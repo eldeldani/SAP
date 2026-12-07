@@ -1,0 +1,185 @@
+---
+# sap_preflight.yml
+#
+# Runs the SAP pre-installation checks (SAP specifics/SAP in Azure) on the
+# target hosts and collects the results on the Ansible controller:
+#   - sap_preflight_sles.sh   OS checks (SLES 15)
+#   - sap_preflight_azure.sh  Azure checks (VM type, Accelerated Networking,
+#                             Azure Extension for SAP, disks...)
+#
+# The scripts are read-only: nothing is changed on the hosts apart from a
+# temporary working directory that is removed at the end.
+#
+# Examples:
+#   ansible-playbook sap_preflight.yml -e target_hosts=TYSV058* -e profile=hana
+#   ansible-playbook sap_preflight.yml -e target_hosts=TYSV058* -e profile=hana \
+#       -e hana_rev=79.04 -e hana_workload=oltp
+#   ansible-playbook sap_preflight.yml -e target_hosts='TYSV06*' -e profile=app -e checks=sles
+#   ansible-playbook sap_preflight.yml -e target_hosts=TYSV058* -e fail_on_fail=true
+#
+# Results:
+#   - Output of each script in the play log
+#   - JSON per host and check in {{ report_dir }}
+#   - One CSV with all hosts: {{ report_dir }}/sap_preflight_<timestamp>.csv
+
+- name: SAP pre-installation checks (SLES 15 / Azure)
+  hosts: "{{ target_hosts }}"
+  become: true
+  gather_facts: false
+  vars:
+    profile: hana                 # hana | app
+    checks: [sles, azure]         # sles, azure or both ("-e checks=sles" also works)
+    hana_rev: ""                  # HANA revision to install, e.g. 79.04 (sles check)
+    hana_workload: ""             # oltp | oltp-scaleout | olap | olap-scaleout | b1 (azure check)
+    saptune_solution: ""          # force a saptune solution (sles check)
+    with_az: false                # also query Azure Resource Manager with az CLI (azure check)
+    offline: false                # do not download the VM lists on the host (azure check)
+    fail_on_fail: false           # mark hosts with at least one FAIL as failed
+    scripts_dir: /data/ansible-data/customer-data/scripts/sap_preflight
+    report_dir: /tmp/sap_preflight_reports
+    remote_dir: /var/tmp/sap_preflight
+    # internal
+    check_list: "{{ checks.split(',') if checks is string else checks }}"
+    host_tag: "{{ inventory_hostname | regex_replace('[^A-Za-z0-9_.-]', '_') }}"
+
+  tasks:
+    - name: Validate parameters
+      ansible.builtin.assert:
+        that:
+          - profile in ['hana', 'app']
+          - check_list | length > 0
+          - check_list | difference(['sles', 'azure']) | length == 0
+          - hana_workload in ['', 'oltp', 'oltp-scaleout', 'olap', 'olap-scaleout', 'b1']
+        fail_msg: "profile must be hana|app, checks sles and/or azure, hana_workload oltp|oltp-scaleout|olap|olap-scaleout|b1"
+      run_once: true
+
+    - name: Set run timestamp
+      ansible.builtin.set_fact:
+        run_ts: "{{ lookup('ansible.builtin.pipe', 'date +%Y%m%d_%H%M%S') }}"
+      run_once: true
+
+    - name: Create report directory on the controller
+      ansible.builtin.file:
+        path: "{{ report_dir }}"
+        state: directory
+        mode: "0750"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: Create remote working directory
+      ansible.builtin.file:
+        path: "{{ remote_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Copy check scripts
+      ansible.builtin.copy:
+        src: "{{ scripts_dir }}/{{ item }}"
+        dest: "{{ remote_dir }}/{{ item }}"
+        mode: "0750"
+      loop: >-
+        {{ (['sap_preflight_sles.sh'] if 'sles' in check_list else [])
+           + (['sap_preflight_azure.sh'] if 'azure' in check_list else []) }}
+
+    # The azure script downloads the current lists from GitHub; these copies
+    # are only used if the host cannot reach GitHub (or with offline=true).
+    - name: Copy VM lists as fallback for the azure check
+      ansible.builtin.copy:
+        src: "{{ scripts_dir }}/{{ item }}"
+        dest: "{{ remote_dir }}/{{ item }}"
+        mode: "0640"
+      loop:
+        - azure_sap_supported_vm_types.txt
+        - azure_hana_certified_vm_types.txt
+      when: "'azure' in check_list"
+      failed_when: false
+
+    - name: Run SLES check
+      ansible.builtin.command:
+        argv: >-
+          {{ [remote_dir ~ '/sap_preflight_sles.sh', '--profile', profile,
+              '--json', remote_dir ~ '/sles.json']
+             + (['--hana-rev', hana_rev | string] if hana_rev | string | length > 0 else [])
+             + (['--saptune-solution', saptune_solution] if saptune_solution | length > 0 else []) }}
+      environment:
+        NO_COLOR: "1"
+      register: sles_run
+      changed_when: false
+      failed_when: sles_run.rc > 2      # 0 = PASS, 1 = WARN, 2 = FAIL, 3 = usage error
+      when: "'sles' in check_list"
+
+    - name: SLES check output
+      ansible.builtin.debug:
+        var: sles_run.stdout_lines
+      when: sles_run.stdout_lines is defined
+
+    - name: Run Azure check
+      ansible.builtin.command:
+        argv: >-
+          {{ [remote_dir ~ '/sap_preflight_azure.sh', '--profile', profile,
+              '--json', remote_dir ~ '/azure.json']
+             + (['--hana-workload', hana_workload] if hana_workload | length > 0 else [])
+             + (['--with-az'] if with_az | bool else [])
+             + (['--offline'] if offline | bool else []) }}
+      environment:
+        NO_COLOR: "1"
+      register: azure_run
+      changed_when: false
+      failed_when: azure_run.rc > 2
+      when: "'azure' in check_list"
+
+    - name: Azure check output
+      ansible.builtin.debug:
+        var: azure_run.stdout_lines
+      when: azure_run.stdout_lines is defined
+
+    - name: Fetch JSON reports to the controller
+      ansible.builtin.fetch:
+        src: "{{ remote_dir }}/{{ item }}.json"
+        dest: "{{ report_dir }}/{{ host_tag }}_{{ item }}.json"
+        flat: true
+      loop: "{{ check_list }}"
+
+    - name: Remove remote working directory
+      ansible.builtin.file:
+        path: "{{ remote_dir }}"
+        state: absent
+
+    - name: Write consolidated CSV report
+      ansible.builtin.copy:
+        dest: "{{ report_dir }}/sap_preflight_{{ run_ts }}.csv"
+        mode: "0640"
+        content: |
+          host;check;id;status;source;message
+          {% for h in ansible_play_hosts %}
+          {% set tag = h | regex_replace('[^A-Za-z0-9_.-]', '_') %}
+          {% for c in check_list %}
+          {% set f = report_dir ~ '/' ~ tag ~ '_' ~ c ~ '.json' %}
+          {% if f is file %}
+          {% for r in (lookup('ansible.builtin.file', f) | from_json).checks %}
+          {{ h }};{{ c }};{{ r.id }};{{ r.status }};{{ r.source | default(r.note | default('')) }};{{ r.message | replace(';', ',') }}
+          {% endfor %}
+          {% endif %}
+          {% endfor %}
+          {% endfor %}
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}:
+          {% if sles_run.rc is defined %}SLES {{ ['OK', 'WARN', 'FAIL'][sles_run.rc] }}
+          ({{ sles_run.stdout | regex_search('Failures: \d+ +Warnings: \d+') }}){% endif %}
+          {% if azure_run.rc is defined %}Azure {{ ['OK', 'WARN', 'FAIL'][azure_run.rc] }}
+          ({{ azure_run.stdout | regex_search('Failures: \d+ +Warnings: \d+') }}){% endif %}
+          - CSV: {{ report_dir }}/sap_preflight_{{ run_ts }}.csv
+
+    - name: Fail hosts with FAIL results
+      ansible.builtin.fail:
+        msg: "SAP pre-installation checks found FAIL results on {{ inventory_hostname }}"
+      when:
+        - fail_on_fail | bool
+        - (sles_run.rc | default(0)) == 2 or (azure_run.rc | default(0)) == 2

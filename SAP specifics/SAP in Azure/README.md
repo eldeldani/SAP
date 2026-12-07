@@ -43,6 +43,56 @@ FAIL  [OS-031] insserv-compat missing (HANA / hostagent installation fails witho
 WARN  [AZ-041] Only the OLD Enhanced Monitoring extension is installed: ... (note 2191498)
 ```
 
+## Ejecución en varios servidores (Ansible y Salt)
+
+En `SALT - Ansible/` hay un playbook y un state que copian los scripts, los ejecutan y recogen los resultados.
+
+### Ansible: `sap_preflight.yml`
+
+Copia `sap_preflight_sles.sh`, `sap_preflight_azure.sh` y las dos listas de VMs a `scripts_dir` en el controlador (por defecto `/data/ansible-data/customer-data/scripts/sap_preflight`), o indica la ruta del repo clonado con `-e scripts_dir=...`.
+
+```bash
+ansible-playbook sap_preflight.yml -e target_hosts='TYSV058*' -e profile=hana -e hana_rev=79.04 -e hana_workload=oltp
+ansible-playbook sap_preflight.yml -e target_hosts='TYSV06*'  -e profile=app -e checks=sles
+```
+
+| Variable | Por defecto | Uso |
+|---|---|---|
+| `profile` | `hana` | `hana` o `app` |
+| `checks` | `[sles, azure]` | `sles`, `azure` o los dos (`-e checks=sles,azure`) |
+| `hana_rev`, `hana_workload`, `saptune_solution` | vacío | Se pasan a los scripts |
+| `with_az`, `offline` | `false` | Opciones del script de Azure |
+| `fail_on_fail` | `false` | Marca como fallido el host con algún FAIL (para usarlo como gate) |
+| `report_dir` | `/tmp/sap_preflight_reports` | En el controlador: JSON por host y un CSV con todos los hosts |
+
+Los hosts quedan sin cambios: el directorio temporal `/var/tmp/sap_preflight` se borra al final.
+
+### Salt: `sap_preflight.sls`
+
+En el master, copia el state y los scripts a `file_roots`:
+
+```
+/srv/salt/sap_preflight.sls
+/srv/salt/sap_preflight/sap_preflight_sles.sh
+/srv/salt/sap_preflight/sap_preflight_azure.sh
+/srv/salt/sap_preflight/azure_sap_supported_vm_types.txt     (opcional, copia de respaldo)
+/srv/salt/sap_preflight/azure_hana_certified_vm_types.txt    (opcional, copia de respaldo)
+```
+
+```bash
+salt 'TYSV058*' state.apply sap_preflight pillar='{"preflight": {"profile": "hana", "hana_rev": "79.04", "hana_workload": "oltp"}}'
+salt -C 'I@servicenow:nttcms_platform:ASK_AWS_* and G@kernel:Linux' state.apply sap_preflight pillar='{"preflight": {"profile": "app", "checks": ["sles"]}}'
+```
+
+Parámetros en el pillar `preflight`: `profile`, `checks`, `hana_rev`, `hana_workload`, `saptune_solution`, `with_az`, `offline` y `fail_on_fail` (por defecto `true`: el state sale en rojo si algún check da FAIL; los WARN no lo hacen fallar).
+
+La salida de cada script aparece en el resultado del state y queda en el minion, en `/var/tmp/sap_preflight/<minion>_sles.txt|json` y `<minion>_azure.txt|json`. Para recoger los JSON:
+
+```bash
+salt 'TYSV058*' cmd.run 'cat /var/tmp/sap_preflight/*_azure.json'
+salt 'TYSV058*' cp.push /var/tmp/sap_preflight/TYSV058_azure.json   # requiere file_recv: True en el master
+```
+
 ## Notas SAP en las que se basa
 
 | Nota | Versión revisada | Uso |
