@@ -86,12 +86,16 @@ salt -C 'I@servicenow:nttcms_platform:ASK_AWS_* and G@kernel:Linux' state.apply 
 
 Parámetros en el pillar `preflight`: `profile`, `checks`, `hana_rev`, `hana_workload`, `saptune_solution`, `with_az`, `offline` y `fail_on_fail` (por defecto `true`: el state sale en rojo si algún check da FAIL; los WARN no lo hacen fallar).
 
-La salida de cada script aparece en el resultado del state y queda en el minion, en `/var/tmp/sap_preflight/<minion>_sles.txt|json` y `<minion>_azure.txt|json`. Para recoger los JSON:
+La salida de cada script aparece en el resultado del state y queda en el minion, en `/var/tmp/sap_preflight/<minion>_sles.txt|json` y `<minion>_azure.txt|json`.
+
+Para consolidar los resultados de todos los minions, ejecuta en el master `SALT - Ansible/sap_preflight_collect.sh` con el mismo target que usaste en el `state.apply`:
 
 ```bash
-salt 'TYSV058*' cmd.run 'cat /var/tmp/sap_preflight/*_azure.json'
-salt 'TYSV058*' cp.push /var/tmp/sap_preflight/TYSV058_azure.json   # requiere file_recv: True en el master
+./sap_preflight_collect.sh 'TYSV058*'
+./sap_preflight_collect.sh -C 'I@servicenow:nttcms_platform:ASK_AWS_* and G@kernel:Linux' -o /tmp/reports
 ```
+
+Muestra un resumen por minion (OK / WARN / FAIL / NO DATA, con la fecha de cada informe) y deja en `/tmp/sap_preflight_reports` (o en `-o`) un CSV `sap_preflight_<fecha>.csv` con una fila por check y minion (`minion;check;id;status;note;message`), listo para filtrar en Excel. Los minions sin informes (state no aplicado o sin respuesta) salen como `NO DATA`. Código de salida 2 si hay algún FAIL o NO DATA.
 
 ## Notas SAP en las que se basa
 
