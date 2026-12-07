@@ -185,6 +185,12 @@ fi
 section "Guest OS support on Azure"
 OS_ID=$( [[ -r "$OS_RELEASE_FILE" ]] && . "$OS_RELEASE_FILE"; echo "${ID:-}")
 OS_VERSION_ID=$( [[ -r "$OS_RELEASE_FILE" ]] && . "$OS_RELEASE_FILE"; echo "${VERSION_ID:-}")
+OS_VARIANT=$( [[ -r "$OS_RELEASE_FILE" ]] && . "$OS_RELEASE_FILE"; echo "${VARIANT_ID:-}")
+# SLES for SAP reports ID="sles" + VARIANT_ID="sles-sap" (baseproduct -> SLES_SAP.prod)
+base_product=$(basename "$(readlink -f "${PREFLIGHT_PRODUCTS_DIR:-/etc/products.d}/baseproduct" 2>/dev/null)" 2>/dev/null)
+if [[ "$OS_ID" == "sles" ]] && [[ "$OS_VARIANT" == "sles-sap" || "$base_product" == "SLES_SAP.prod" ]]; then
+    OS_ID="sles_sap"
+fi
 OS_MAJOR="${OS_VERSION_ID%%.*}"
 if [[ "$OS_VERSION_ID" == *.* ]]; then SP="${OS_VERSION_ID#*.}"; else SP=0; fi
 [[ "$SP" =~ ^[0-9]+$ ]] || SP=0
@@ -269,7 +275,8 @@ fi
 
 # 1928533: Standard_M832ixs_v2 on SLES 15 SP4 -> kernel 5.14.21-150400.24.55 or later recommended
 if [[ "$VM_SIZE" == "Standard_M832ixs_v2" && "$OS_MAJOR" == "15" && "$SP" == "4" ]]; then
-    krel=$(uname -r); krel="${krel%-*}"
+    krel=$(rpm -q --qf '%{VERSION}-%{RELEASE}\n' -f "/boot/vmlinuz-$(uname -r)" 2>/dev/null | grep -v 'not owned' | head -n1)
+    [[ -n "$krel" ]] || { krel=$(uname -r); krel="${krel%-*}"; }
     if [[ "$(printf '%s\n%s\n' "$krel" "5.14.21-150400.24.55" | sort -V | head -n1)" == "5.14.21-150400.24.55" ]]; then
         pass AZ-025 "note 1928533 v204" "Kernel $krel >= 5.14.21-150400.24.55 (recommended for Standard_M832ixs_v2)"
     else
