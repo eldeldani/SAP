@@ -34,8 +34,13 @@ PROFILE=""
 JSON_FILE=""
 WITH_AZ=0
 HANA_WORKLOAD=""
-VM_LIST="$SCRIPT_DIR/azure_sap_supported_vm_types.txt"
-HANA_LIST="$SCRIPT_DIR/azure_hana_certified_vm_types.txt"
+VM_LIST=""            # path or URL; empty = download from LISTS_URL, fall back to local copy
+HANA_LIST=""
+OFFLINE=0
+# Where the VM lists are downloaded from (raw files of the GitHub repository).
+# Override with PREFLIGHT_LISTS_URL to use an internal mirror.
+LISTS_URL="${PREFLIGHT_LISTS_URL:-https://raw.githubusercontent.com/eldeldani/SAP/main/SAP%20specifics/SAP%20in%20Azure}"
+TMP_DIR=""
 FAILURES=0
 WARNINGS=0
 RESULTS=()
@@ -62,8 +67,11 @@ Options:
                          app  = S/4HANA / NetWeaver application server VM
   --with-az              Also query Azure Resource Manager with the Azure CLI
                          (az must be installed and logged in, e.g. az login --identity)
-  --vm-list <file>       VM types file (default: azure_sap_supported_vm_types.txt)
-  --hana-list <file>     HANA certified VM types (default: azure_hana_certified_vm_types.txt)
+  --vm-list <file|URL>   VM types list (default: download azure_sap_supported_vm_types.txt
+                         from the repository, local copy next to the script as fallback)
+  --hana-list <file|URL> HANA certified VM types (default: same for
+                         azure_hana_certified_vm_types.txt)
+  --offline              Do not download the lists; use only local files
   --hana-workload <w>    Workload the HANA VM must be certified for:
                          oltp | oltp-scaleout | olap | olap-scaleout | b1
   --json <file>          Also write the results as JSON to <file>
@@ -121,6 +129,7 @@ while [[ $# -gt 0 ]]; do
         --with-az)   WITH_AZ=1; shift ;;
         --vm-list)   VM_LIST="${2:-}"; shift 2 ;;
         --hana-list) HANA_LIST="${2:-}"; shift 2 ;;
+        --offline)   OFFLINE=1; shift ;;
         --hana-workload) HANA_WORKLOAD="${2:-}"; shift 2 ;;
         --json)      JSON_FILE="${2:-}"; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
@@ -136,6 +145,51 @@ have python3 || { echo "python3 is required (part of the SLES 15 base system)" >
 
 printf 'SAP pre-installation check (Azure) - host %s - profile %s - %s\n' \
     "$(hostname 2>/dev/null)" "$PROFILE" "$(date '+%Y-%m-%d %H:%M:%S')"
+
+# ---------------------------------------------------------------------------
+# 0. VM lists: download the current version from the repository so they do
+#    not have to be copied next to the script; local copy as fallback.
+# ---------------------------------------------------------------------------
+TMP_DIR=$(mktemp -d /tmp/sap_preflight_azure.XXXXXX)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+fetch_list() {  # fetch_list <option value> <default file name> -> prints local path, source on fd 3
+    local value="$1" name="$2" url="" dest
+    dest="$TMP_DIR/$name"
+    if [[ -n "$value" && ! "$value" =~ ^https?:// ]]; then
+        echo "$value"; echo "file $value" >&3; return
+    fi
+    if [[ "$value" =~ ^https?:// ]]; then url="$value"
+    elif (( OFFLINE == 0 )); then url="$LISTS_URL/$name"; fi
+    if [[ -n "$url" ]] && curl -fsSL --max-time 20 -o "$dest" "$url" 2>/dev/null \
+       && grep -qE '^Standard_' "$dest"; then
+        echo "$dest"; echo "download $url" >&3; return
+    fi
+    if [[ -r "$SCRIPT_DIR/$name" ]]; then
+        echo "$SCRIPT_DIR/$name"
+        if [[ -n "$url" ]]; then echo "fallback $SCRIPT_DIR/$name (download failed: $url)" >&3
+        else echo "file $SCRIPT_DIR/$name" >&3; fi
+        return
+    fi
+    echo "$SCRIPT_DIR/$name"; echo "missing ${url:-$SCRIPT_DIR/$name}" >&3
+}
+
+section "VM lists"
+for spec in "VM_LIST azure_sap_supported_vm_types.txt" "HANA_LIST azure_hana_certified_vm_types.txt"; do
+    read -r var name <<<"$spec"
+    exec 3>"$TMP_DIR/.src"
+    path=$(fetch_list "${!var}" "$name")
+    exec 3>&-
+    read -r src_kind src_detail <"$TMP_DIR/.src"
+    printf -v "$var" '%s' "$path"
+    list_version=$(grep -m1 -oE '(Version [0-9]+, released [0-9.]+|export of [0-9.]+)' "$path" 2>/dev/null)
+    case "$src_kind" in
+        download) info AZ-000 "$name downloaded from repository${list_version:+ ($list_version)}" ;;
+        file)     info AZ-000 "$name read from $src_detail${list_version:+ ($list_version)}" ;;
+        fallback) warn AZ-000 "Lists" "Could not download $name; using local copy $src_detail${list_version:+ ($list_version)}" ;;
+        missing)  warn AZ-000 "Lists" "$name not available (download failed and no local copy): $src_detail" ;;
+    esac
+done
 
 # ---------------------------------------------------------------------------
 # 1. Instance metadata (IMDS)
@@ -249,7 +303,7 @@ else
     hana_workloads=""
     [[ -r "$HANA_LIST" ]] && hana_workloads=$(awk -v s="$VM_SIZE" '!/^#/ && $1==s {print $2; exit}' "$HANA_LIST")
     if (( hana_entries == 0 )); then
-        warn AZ-021 "SAP HANA HW Directory" "HANA certified list ($HANA_LIST) is empty: verify $VM_SIZE manually in the SAP HANA Hardware Directory"
+        warn AZ-021 "SAP HANA HW Directory" "HANA certified list ($HANA_LIST) not available or empty: verify $VM_SIZE manually in the SAP HANA Hardware Directory"
     elif [[ -z "$hana_workloads" ]]; then
         fail AZ-021 "SAP HANA HW Directory" "$VM_SIZE is NOT certified for SAP HANA (not in $HANA_LIST)"
     elif [[ -n "$HANA_WORKLOAD" ]]; then

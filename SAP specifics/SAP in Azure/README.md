@@ -21,11 +21,16 @@ Comprobaciones de solo lectura que se lanzan **antes** de instalar SAP HANA o un
 ./sap_preflight_azure.sh --profile app --with-az
 ```
 
+Solo hace falta copiar los scripts al servidor. `sap_preflight_azure.sh` descarga las listas de VMs (`azure_sap_supported_vm_types.txt` y `azure_hana_certified_vm_types.txt`) de la rama `main` de este repositorio cada vez que se ejecuta, así que siempre usa la versión más reciente. Si no hay salida a internet, usa la copia local que encuentre junto al script y lo indica con un WARN. La primera sección de la salida dice de dónde ha leído cada lista y su versión.
+
 Opciones útiles:
 
 - `--hana-rev <revisión>` en el script de SO. Comprueba que la revisión de HANA que vas a instalar está soportada en el SP de SLES (nota 2235581). Sin esta opción, solo muestra las revisiones mínimas.
 - `--saptune-solution <nombre>` en el script de SO, para exigir una solución concreta. Por defecto acepta cualquiera de las válidas para el perfil: `hana` → HANA, S4HANA-DBSERVER, NETWEAVER+HANA, S4HANA-APP+DB; `app` → S4HANA-APPSERVER, NETWEAVER, S4HANA-APP+DB, NETWEAVER+HANA.
 - `--hana-workload oltp|oltp-scaleout|olap|olap-scaleout|b1` en el script de Azure: comprueba que la VM está certificada para esa carga (p. ej. `olap` para BW/4HANA).
+- `--vm-list` / `--hana-list <fichero|URL>` en el script de Azure: lista concreta, local o descargada de una URL.
+- `--offline` en el script de Azure: no descarga nada y usa solo las listas locales.
+- `PREFLIGHT_LISTS_URL=<url base>`: variable de entorno para descargar las listas de un servidor interno en lugar de GitHub.
 - `--with-az` en el script de Azure. Requiere az CLI con sesión iniciada, por ejemplo `az login --identity` con la managed identity de la VM y permiso de lectura sobre el resource group.
 - `NO_COLOR=1` para quitar los colores, por ejemplo cuando la salida va a un fichero de log.
 
