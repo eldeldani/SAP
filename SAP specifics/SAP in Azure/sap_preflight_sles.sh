@@ -8,13 +8,14 @@
 # Every check prints the SAP Note it is based on. Notes reviewed for this
 # version (PDF exports dated 07.12.2026):
 #   2578899 v56 (22.01.2026)  SUSE Linux Enterprise Server 15: Installation Note
-#   2684254                   SAP HANA DB: Recommended OS settings for SLES 15
-#   2235581                   SAP HANA: Supported Operating Systems
+#   2684254 v30 (22.07.2026)  SAP HANA DB: Recommended OS settings for SLES 15
+#   2235581 v93 (27.10.2026)  SAP HANA: Supported Operating Systems
 # Checks that reference other notes (611361, 1597355, 3139184, 1275776) are
 # marked "not reviewed" and only raise WARN.
 #
 # Usage (as root):
 #   ./sap_preflight_sles.sh --profile hana
+#   ./sap_preflight_sles.sh --profile hana --hana-rev 79.04
 #   ./sap_preflight_sles.sh --profile app --json /tmp/preflight_os.json
 #
 # Exit codes: 0 = all PASS, 1 = at least one WARN, 2 = at least one FAIL,
@@ -27,6 +28,7 @@ set -uo pipefail
 PROFILE=""
 JSON_FILE=""
 SAPTUNE_SOLUTION=""
+HANA_REV=""
 FAILURES=0
 WARNINGS=0
 RESULTS=()          # "STATUS|ID|NOTE|MESSAGE" for the JSON report
@@ -54,6 +56,8 @@ Options:
                              app  = S/4HANA / NetWeaver application server (ASCS, PAS, AAS)
   --saptune-solution <name>  saptune solution expected (default: HANA for hana,
                              S4HANA-APPSERVER for app)
+  --hana-rev <rev>           HANA 2.0 revision to be installed (e.g. 59.17, 79.04, 85)
+                             to check it against the SLES SP (note 2235581)
   --json <file>              Also write the results as JSON to <file>
   -h, --help                 Display this help text
 
@@ -114,6 +118,7 @@ while [[ $# -gt 0 ]]; do
         --profile)          PROFILE="${2:-}"; shift 2 ;;
         --saptune-solution) SAPTUNE_SOLUTION="${2:-}"; shift 2 ;;
         --json)             JSON_FILE="${2:-}"; shift 2 ;;
+        --hana-rev)         HANA_REV="${2:-}"; shift 2 ;;
         -h|--help)          usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage; exit 3 ;;
     esac
@@ -160,16 +165,38 @@ else
 fi
 
 if [[ "$PROFILE" == "hana" ]]; then
-    # SLES 15 GA..SP7 are listed in 2235581 for HANA 2.0. Supported HANA SPS
-    # per SP (as far as readable in the PDF export):
+    # SLES 15 SPs supported for HANA 2.0 and the minimum revision per HANA SPS
+    # (note 2235581 v93). Format: "SPS:minimum revision ..."
     case "$SP" in
-        7|6) pass OS-002 2235581 "SLES 15 SP$SP supported for HANA 2.0 SPS05, SPS07, SPS08 (check minimum revision in the note)" ;;
-        5)   pass OS-002 2235581 "SLES 15 SP5 supported for HANA 2.0 SPS05, SPS06, SPS07, SPS08 (check minimum revision in the note)" ;;
-        4|3) pass OS-002 2235581 "SLES 15 SP$SP supported for HANA 2.0 SPS05, SPS06, SPS07 (no SPS08)" ;;
-        2|1) warn OS-002 2235581 "SLES 15 SP$SP only supports HANA 2.0 up to SPS06; plan an OS upgrade" ;;
-        0)   warn OS-002 2235581 "SLES 15 GA only supports HANA 2.0 SPS03-SPS05; plan an OS upgrade" ;;
-        *)   warn OS-002 2235581 "SLES 15 SP$SP not listed in the reviewed version of the note" ;;
+        7) hana_matrix="05:59.17 07:79.04 08:85" ;;
+        6) hana_matrix="05:59.12 07:77 08:80" ;;
+        5) hana_matrix="05:59.08 06:67.01 07:70 08:80" ;;
+        4) hana_matrix="05:59.02 06:63 07:70" ;;
+        3) hana_matrix="05:55 06:60 07:70" ;;
+        2) hana_matrix="04:48.01 05:50 06:60" ;;
+        1) hana_matrix="04:44 05:50 06:60" ;;
+        0) hana_matrix="03:34 04:40 05:50" ;;
+        *) hana_matrix="" ;;
     esac
+    readable=$(sed -E 's/([0-9]+):([0-9.]+)/SPS\1 >= rev \2/g; s/ SPS/, SPS/g' <<<"$hana_matrix")
+    if [[ -z "$hana_matrix" ]]; then
+        fail OS-002 2235581 "SLES 15 SP$SP is not listed as supported for SAP HANA 2.0"
+    elif [[ -z "$HANA_REV" ]]; then
+        pass OS-002 2235581 "SLES 15 SP$SP supported for HANA 2.0: $readable (use --hana-rev to check your revision)"
+    elif [[ ! "$HANA_REV" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        warn OS-002 2235581 "--hana-rev '$HANA_REV' not understood (expected e.g. 79.04)"
+    else
+        rev_major="${HANA_REV%%.*}"
+        rev_sps=$(printf '%02d' $((10#$rev_major / 10)))
+        min_rev=$(tr ' ' '\n' <<<"$hana_matrix" | awk -F: -v s="$rev_sps" '$1==s {print $2}')
+        if [[ -z "$min_rev" ]]; then
+            fail OS-002 2235581 "HANA 2.0 SPS$rev_sps (rev $HANA_REV) is not supported on SLES 15 SP$SP. Supported: $readable"
+        elif ver_ge "$HANA_REV" "$min_rev"; then
+            pass OS-002 2235581 "HANA 2.0 rev $HANA_REV supported on SLES 15 SP$SP (minimum for SPS$rev_sps: $min_rev)"
+        else
+            fail OS-002 2235581 "HANA 2.0 rev $HANA_REV too old for SLES 15 SP$SP: SPS$rev_sps needs >= rev $min_rev"
+        fi
+    fi
 else
     pass OS-002 2578899 "SLES 15 SP$SP (any SP officially released by SUSE is allowed; latest SP recommended)"
 fi
@@ -194,6 +221,27 @@ if have zypper; then
     else
         warn OS-004 2578899 "SAP Applications module repository not found (needed for saptune, sap patterns)"
     fi
+
+    # "strongly recommended to carry out an online update" (2578899)
+    timeout 120 zypper --non-interactive --no-refresh patch-check >/dev/null 2>&1
+    case $? in
+        0)       pass OS-005 2578899 "No pending patches (according to the local repository metadata)" ;;
+        100|101) warn OS-005 2578899 "Pending patches (zypper patch-check): bring the system up to date before installing" ;;
+        *)       warn OS-005 2578899 "Could not run 'zypper patch-check'" ;;
+    esac
+fi
+
+if [[ -n "$(rpm_ver patterns-server-enterprise-sap_server)" ]]; then
+    pass OS-006 2578899 "Pattern 'SAP Application Server Base' (sap_server) installed"
+else
+    warn OS-006 2578899 "Pattern 'SAP Application Server Base' (sap_server) not installed (zypper in -t pattern sap_server)"
+fi
+
+default_target=$(systemctl get-default 2>/dev/null)
+if [[ "$default_target" == "multi-user.target" ]]; then
+    pass OS-007 2578899 "Default boot target is non-graphical (multi-user.target)"
+else
+    warn OS-007 2578899 "Default boot target is '${default_target:-unknown}'; non-graphical multi-user.target recommended"
 fi
 
 # ---------------------------------------------------------------------------
@@ -345,8 +393,8 @@ fi
 
 if [[ "$SP" == "2" || "$SP" == "3" ]]; then
     psmisc_ver=$(rpm_ver psmisc)
-    if [[ "$psmisc_ver" == "23.0-6.13.1" ]]; then
-        fail OS-037 2578899 "psmisc 23.0-6.13.1 kills wrong SAP processes in clusters: update it"
+    if [[ -n "$psmisc_ver" ]] && ! ver_ge "$psmisc_ver" "23.0-6.16.1"; then
+        fail OS-037 2578899 "psmisc $psmisc_ver can terminate wrong ASCS/ERS processes in clusters: update to >= 23.0-6.16.1"
     else
         pass OS-037 2578899 "psmisc ${psmisc_ver:-not installed}"
     fi
@@ -360,11 +408,11 @@ if [[ "$SP" == "2" && "$PROFILE" == "hana" ]]; then
     else
         fail OS-038 2684254 "Kernel $kernel_rel < 5.3.18-24.24.1 required for HANA on SP2"
     fi
-elif [[ "$SP" == "4" && "$PROFILE" == "hana" ]]; then
+elif [[ "$SP" == "4" && "$PROFILE" == "hana" && "$(uname -m)" == "ppc64le" ]]; then
     if ver_ge "$kernel_rel" "5.14.21-150400.24.11.1"; then
         pass OS-038 2578899 "Kernel $kernel_rel >= 5.14.21-150400.24.11.1"
     else
-        fail OS-038 2578899 "Kernel $kernel_rel: GA SP4 kernel blocks/crashes HANA (__kernel_clock_gettime)"
+        fail OS-038 2578899 "Kernel $kernel_rel: GA SP4 kernel on IBM Power blocks/crashes HANA (__kernel_clock_gettime)"
     fi
 fi
 info OS-039 "Running kernel $(uname -r); on Azure check kernel flavour requirements in note 3123142 (not reviewed)"
@@ -457,8 +505,9 @@ if [[ "$PROFILE" == "hana" ]]; then
     else
         fail HDB-002 2684254 "Transparent huge pages = ${thp:-unknown}, expected $expected_thp for SP$SP"
     fi
-    if (( SP >= 5 )) && [[ "$thp" == "madvise" ]]; then
-        warn HDB-003 2578899 "THP=madvise on SP5-SP7: known swap/hang issue, check SUSE TID 22286 for the kernel fix"
+    numa_nodes=$(ls -d /sys/devices/system/node/node[0-9]* 2>/dev/null | wc -l)
+    if (( SP >= 5 )) && [[ "$thp" == "madvise" ]] && (( numa_nodes > 1 )); then
+        warn HDB-003 2578899 "THP=madvise on SP$SP with $numa_nodes NUMA nodes: known swap/hang issue, check SUSE TID 22286"
     fi
 
     ksm=$(cat /sys/kernel/mm/ksm/run 2>/dev/null || echo 0)
@@ -479,11 +528,21 @@ if [[ "$PROFILE" == "hana" ]]; then
         info HDB-005 "CPU frequency scaling / C-states not exposed to the guest (normal on Azure VMs)"
     fi
 
+    # TSX (Intel only): default "off" on SP6 from kernel 6.4.0-150600.23.42.1 and on
+    # SP7, changed to "auto" with 6.4.0-150600.23.65.1 (SP6) / 6.4.0-150700.53.11.1 (SP7)
     if grep -q GenuineIntel /proc/cpuinfo 2>/dev/null && (( SP >= 6 )); then
-        if grep -qw rtm /proc/cpuinfo || grep -Eq 'tsx=(on|auto)' /proc/cmdline; then
-            pass HDB-006 2684254 "Intel TSX available"
+        case "$SP" in
+            6) tsx_auto_kernel="6.4.0-150600.23.65.1" ;;
+            *) tsx_auto_kernel="6.4.0-150700.53.11.1" ;;
+        esac
+        if grep -qw rtm /proc/cpuinfo; then
+            pass HDB-006 2684254 "Intel TSX enabled"
+        elif grep -Eq 'tsx=(on|auto)' /proc/cmdline; then
+            info HDB-006 "tsx= set on the kernel command line but TSX not visible: CPU affected by TAA or not exposed by the hypervisor"
+        elif ! ver_ge "$kernel_rel" "$tsx_auto_kernel"; then
+            warn HDB-006 2684254 "Intel TSX off by default in kernel $kernel_rel: update to >= $tsx_auto_kernel or add kernel parameter tsx=auto"
         else
-            warn HDB-006 2684254 "Intel TSX appears disabled (default off on SP6/SP7 kernels): consider kernel parameter tsx=auto"
+            info HDB-006 "Kernel defaults to tsx=auto but TSX not visible: CPU affected by TAA or not exposed by the hypervisor"
         fi
     fi
 

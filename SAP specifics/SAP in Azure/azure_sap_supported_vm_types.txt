@@ -3,12 +3,18 @@
 #   SAP Note 1928533 - SAP Applications on Microsoft Azure: Supported Products
 #   and Azure VM types - Version 204, released 03.12.2026
 #
-# Format: <VM type> <category>
-#   current         -> current generation, full support (app + non-HANA DB)
-#   previous-gen    -> previous generation, still supported; SAP recommends
-#                      migrating to current generation
-#   appserver-only  -> no Premium Storage: supported ONLY for application
-#                      server / dialog instances
+# Format: <VM type> <category> <min SLES 15 SP> <Gen2 only> <min OS disk GB>
+#   category:
+#     current         current generation, full support (app + non-HANA DB)
+#     previous-gen    previous generation, still supported; SAP recommends
+#                     migrating to current generation
+#     appserver-only  no Premium Storage: supported ONLY for application
+#                     server / dialog instances
+#     retired         listed in the note but retired by Microsoft (A8-A11)
+#   min SLES 15 SP:   "Limitations for the previously supported OS versions"
+#                     column of the note ("-" = no SLES 15 restriction)
+#   Gen2 only:        "Gen2 only" / "Only usage of Azure Gen2 VM format"
+#   min OS disk GB:   "Base VHD minimum size supported" ("-" = no restriction)
 #
 # IMPORTANT: for SAP HANA this list is NOT the reference. HANA VMs must be
 # listed in the SAP HANA Hardware Directory -> see azure_hana_certified_vm_types.txt
@@ -18,395 +24,395 @@
 #
 # When SAP releases a new version of note 1928533, regenerate/edit this file
 # and update the version line above.
-Standard_A5 previous-gen
-Standard_A6 previous-gen
-Standard_A7 previous-gen
-Standard_A8 previous-gen
-Standard_A9 previous-gen
-Standard_A10 previous-gen
-Standard_A11 previous-gen
-Standard_D11 previous-gen
-Standard_D12 previous-gen
-Standard_D13 previous-gen
-Standard_D14 previous-gen
-Standard_D11_v2 appserver-only
-Standard_D12_v2 appserver-only
-Standard_D13_v2 appserver-only
-Standard_D14_v2 appserver-only
-Standard_D15_v2 appserver-only
-Standard_D2_v3 appserver-only
-Standard_D4_v3 appserver-only
-Standard_D8_v3 appserver-only
-Standard_D16_v3 appserver-only
-Standard_D32_v3 appserver-only
-Standard_D64_v3 appserver-only
-Standard_D2ads_v5 current
-Standard_D4ads_v5 current
-Standard_D8ads_v5 current
-Standard_D16ads_v5 current
-Standard_D32ads_v5 current
-Standard_D48ads_v5 current
-Standard_D64ads_v5 current
-Standard_D96ads_v5 current
-Standard_D2ads_v6 current
-Standard_D4ads_v6 current
-Standard_D8ads_v6 current
-Standard_D16ads_v6 current
-Standard_D32ads_v6 current
-Standard_D48ads_v6 current
-Standard_D64ads_v6 current
-Standard_D96ads_v6 current
-Standard_D2ads_v7 current
-Standard_D4ads_v7 current
-Standard_D8ads_v7 current
-Standard_D16ads_v7 current
-Standard_D32ads_v7 current
-Standard_D48ads_v7 current
-Standard_D64ads_v7 current
-Standard_D96ads_v7 current
-Standard_D128ads_v7 current
-Standard_D160ads_v7 current
-Standard_D2as_v4 previous-gen
-Standard_D4as_v4 previous-gen
-Standard_D8as_v4 previous-gen
-Standard_D16as_v4 previous-gen
-Standard_D32as_v4 previous-gen
-Standard_D48as_v4 previous-gen
-Standard_D64as_v4 previous-gen
-Standard_D96as_v4 previous-gen
-Standard_D2as_v5 current
-Standard_D4as_v5 current
-Standard_D8as_v5 current
-Standard_D16as_v5 current
-Standard_D32as_v5 current
-Standard_D48as_v5 current
-Standard_D64as_v5 current
-Standard_D96as_v5 current
-Standard_D2as_v6 current
-Standard_D4as_v6 current
-Standard_D8as_v6 current
-Standard_D16as_v6 current
-Standard_D32as_v6 current
-Standard_D48as_v6 current
-Standard_D64as_v6 current
-Standard_D96as_v6 current
-Standard_D2as_v7 current
-Standard_D4as_v7 current
-Standard_D8as_v7 current
-Standard_D16as_v7 current
-Standard_D32as_v7 current
-Standard_D48as_v7 current
-Standard_D64as_v7 current
-Standard_D96as_v7 current
-Standard_D128as_v7 current
-Standard_D160as_v7 current
-Standard_D2ds_v4 previous-gen
-Standard_D4ds_v4 previous-gen
-Standard_D8ds_v4 previous-gen
-Standard_D16ds_v4 previous-gen
-Standard_D32ds_v4 previous-gen
-Standard_D48ds_v4 previous-gen
-Standard_D64ds_v4 previous-gen
-Standard_D2ds_v5 current
-Standard_D4ds_v5 current
-Standard_D8ds_v5 current
-Standard_D16ds_v5 current
-Standard_D32ds_v5 current
-Standard_D48ds_v5 current
-Standard_D64ds_v5 current
-Standard_D96ds_v5 current
-Standard_D2ds_v6 current
-Standard_D4ds_v6 current
-Standard_D8ds_v6 current
-Standard_D16ds_v6 current
-Standard_D32ds_v6 current
-Standard_D48ds_v6 current
-Standard_D64ds_v6 current
-Standard_D96ds_v6 current
-Standard_D128ds_v6 current
-Standard_D2s_v3 previous-gen
-Standard_D4s_v3 previous-gen
-Standard_D8s_v3 previous-gen
-Standard_D16s_v3 previous-gen
-Standard_D32s_v3 previous-gen
-Standard_D48s_v3 previous-gen
-Standard_D64s_v3 previous-gen
-Standard_D2s_v5 current
-Standard_D4s_v5 current
-Standard_D8s_v5 current
-Standard_D16s_v5 current
-Standard_D32s_v5 current
-Standard_D48s_v5 current
-Standard_D64s_v5 current
-Standard_D96s_v5 current
-Standard_D2s_v6 current
-Standard_D4s_v6 current
-Standard_D8s_v6 current
-Standard_D16s_v6 current
-Standard_D32s_v6 current
-Standard_D48s_v6 current
-Standard_D64s_v6 current
-Standard_D96s_v6 current
-Standard_D128s_v6 current
-Standard_DS11 previous-gen
-Standard_DS12 previous-gen
-Standard_DS13 previous-gen
-Standard_DS14 previous-gen
-Standard_DS11_v2 previous-gen
-Standard_DS12_v2 previous-gen
-Standard_DS13_v2 previous-gen
-Standard_DS14_v2 previous-gen
-Standard_DS15_v2 previous-gen
-Standard_E8-4s_v3 previous-gen
-Standard_E2_v3 appserver-only
-Standard_E4_v3 appserver-only
-Standard_E8_v3 appserver-only
-Standard_E16_v3 appserver-only
-Standard_E32_v3 appserver-only
-Standard_E64_v3 appserver-only
-Standard_E2ads_v5 current
-Standard_E4ads_v5 current
-Standard_E8ads_v5 current
-Standard_E16ads_v5 current
-Standard_E20ads_v5 current
-Standard_E32ads_v5 current
-Standard_E48ads_v5 current
-Standard_E64ads_v5 current
-Standard_E96ads_v5 current
-Standard_E2ads_v6 current
-Standard_E4ads_v6 current
-Standard_E8ads_v6 current
-Standard_E16ads_v6 current
-Standard_E20ads_v6 current
-Standard_E32ads_v6 current
-Standard_E48ads_v6 current
-Standard_E64ads_v6 current
-Standard_E96ads_v6 current
-Standard_E2ads_v7 current
-Standard_E4ads_v7 current
-Standard_E8ads_v7 current
-Standard_E16ads_v7 current
-Standard_E32ads_v7 current
-Standard_E48ads_v7 current
-Standard_E64ads_v7 current
-Standard_E96ads_v7 current
-Standard_E128ads_v7 current
-Standard_E160ads_v7 current
-Standard_E2as_v4 previous-gen
-Standard_E4as_v4 previous-gen
-Standard_E8as_v4 previous-gen
-Standard_E16as_v4 previous-gen
-Standard_E20as_v4 previous-gen
-Standard_E32as_v4 previous-gen
-Standard_E48as_v4 previous-gen
-Standard_E64as_v4 previous-gen
-Standard_E96as_v4 previous-gen
-Standard_E2as_v5 current
-Standard_E4as_v5 current
-Standard_E8as_v5 current
-Standard_E16as_v5 current
-Standard_E20as_v5 current
-Standard_E32as_v5 current
-Standard_E48as_v5 current
-Standard_E64as_v5 current
-Standard_E96as_v5 current
-Standard_E2as_v6 current
-Standard_E4as_v6 current
-Standard_E8as_v6 current
-Standard_E16as_v6 current
-Standard_E20as_v6 current
-Standard_E32as_v6 current
-Standard_E48as_v6 current
-Standard_E64as_v6 current
-Standard_E96as_v6 current
-Standard_E2as_v7 current
-Standard_E4as_v7 current
-Standard_E8as_v7 current
-Standard_E16as_v7 current
-Standard_E32as_v7 current
-Standard_E48as_v7 current
-Standard_E64as_v7 current
-Standard_E96as_v7 current
-Standard_E128as_v7 current
-Standard_E160as_v7 current
-Standard_E2ds_v4 previous-gen
-Standard_E4ds_v4 previous-gen
-Standard_E8ds_v4 previous-gen
-Standard_E16ds_v4 previous-gen
-Standard_E20ds_v4 previous-gen
-Standard_E32ds_v4 previous-gen
-Standard_E48ds_v4 previous-gen
-Standard_E64ds_v4 previous-gen
-Standard_E2ds_v5 current
-Standard_E4ds_v5 current
-Standard_E8ds_v5 current
-Standard_E16ds_v5 current
-Standard_E20ds_v5 current
-Standard_E32ds_v5 current
-Standard_E48ds_v5 current
-Standard_E64ds_v5 current
-Standard_E96ds_v5 current
-Standard_E2ds_v6 current
-Standard_E4ds_v6 current
-Standard_E8ds_v6 current
-Standard_E16ds_v6 current
-Standard_E20ds_v6 current
-Standard_E32ds_v6 current
-Standard_E48ds_v6 current
-Standard_E64ds_v6 current
-Standard_E96ds_v6 current
-Standard_E128ds_v6 current
-Standard_E192ids_v6 current
-Standard_E192is_v6 current
-Standard_E2s_v3 previous-gen
-Standard_E4s_v3 previous-gen
-Standard_E8s_v3 previous-gen
-Standard_E16s_v3 previous-gen
-Standard_E20s_v3 previous-gen
-Standard_E32s_v3 previous-gen
-Standard_E48s_v3 previous-gen
-Standard_E64s_v3 previous-gen
-Standard_E2s_v5 current
-Standard_E4s_v5 current
-Standard_E8s_v5 current
-Standard_E16s_v5 current
-Standard_E20s_v5 current
-Standard_E32s_v5 current
-Standard_E48s_v5 current
-Standard_E64s_v5 current
-Standard_E96s_v5 current
-Standard_E2s_v6 current
-Standard_E4s_v6 current
-Standard_E8s_v6 current
-Standard_E16s_v6 current
-Standard_E20s_v6 current
-Standard_E32s_v6 current
-Standard_E48s_v6 current
-Standard_E64s_v6 current
-Standard_E96s_v6 current
-Standard_E128s_v6 current
-Standard_F1ads_v7 current
-Standard_F2ads_v7 current
-Standard_F4ads_v7 current
-Standard_F8ads_v7 current
-Standard_F16ads_v7 current
-Standard_F32ads_v7 current
-Standard_F48ads_v7 current
-Standard_F64ads_v7 current
-Standard_F80ads_v7 current
-Standard_F1amds_v7 current
-Standard_F2amds_v7 current
-Standard_F4amds_v7 current
-Standard_F8amds_v7 current
-Standard_F16amds_v7 current
-Standard_F32amds_v7 current
-Standard_F48amds_v7 current
-Standard_F64amds_v7 current
-Standard_F80amds_v7 current
-Standard_F1ams_v7 current
-Standard_F2ams_v7 current
-Standard_F4ams_v7 current
-Standard_F8ams_v7 current
-Standard_F16ams_v7 current
-Standard_F32ams_v7 current
-Standard_F48ams_v7 current
-Standard_F64ams_v7 current
-Standard_F80ams_v7 current
-Standard_F1as_v7 current
-Standard_F2as_v7 current
-Standard_F4as_v7 current
-Standard_F8as_v7 current
-Standard_F16as_v7 current
-Standard_F32as_v7 current
-Standard_F48as_v7 current
-Standard_F64as_v7 current
-Standard_F80as_v7 current
-Standard_G1 appserver-only
-Standard_G2 appserver-only
-Standard_G3 appserver-only
-Standard_G4 appserver-only
-Standard_G5 appserver-only
-Standard_GS1 previous-gen
-Standard_GS2 previous-gen
-Standard_GS3 previous-gen
-Standard_GS4 previous-gen
-Standard_GS5 previous-gen
-Standard_M64bds_1_v3 current
-Standard_M96bds_2_v3 current
-Standard_M128bds_3_v3 current
-Standard_M176bds_4_v3 current
-Standard_M16bds_v3 current
-Standard_M32bds_v3 current
-Standard_M48bds_v3 current
-Standard_M64bds_v3 current
-Standard_M96bds_v3 current
-Standard_M128bds_v3 current
-Standard_M176bds_v3 current
-Standard_M16bs_v3 current
-Standard_M32bs_v3 current
-Standard_M48bs_v3 current
-Standard_M64bs_v3 current
-Standard_M96bs_v3 current
-Standard_M128bs_v3 current
-Standard_M176bs_v3 current
-Standard_M32dms_v2 appserver-only
-Standard_M64dms_v2 appserver-only
-Standard_M128dms_v2 appserver-only
-Standard_M624ds_12_v3 current
-Standard_M48ds_1_v3 current
-Standard_M96ds_1_v3 current
-Standard_M96ds_2_v3 current
-Standard_M176ds_3_v3 current
-Standard_M176ds_4_v3 current
-Standard_M416ds_6_v3 current
-Standard_M416ds_8_v3 current
-Standard_M64ds_v2 appserver-only
-Standard_M128ds_v2 appserver-only
-Standard_M12ds_v3 current
-Standard_M24ds_v3 current
-Standard_M192idms_v2 appserver-only
-Standard_M832ids_12_v3 current
-Standard_M832ids_16_v3 current
-Standard_M192ids_v2 appserver-only
-Standard_M192ims_v2 appserver-only
-Standard_M832is_12_v3 current
-Standard_M832is_16_v3 current
-Standard_M192is_v2 appserver-only
-Standard_M896ixds_24_v3 current
-Standard_M896ixds_32_v3 current
-Standard_M1792ixds_32_v3 current
-Standard_M832ixs previous-gen
-Standard_M420ixs_v2 appserver-only
-Standard_M832ixs_v2 previous-gen
-Standard_M32ls previous-gen
-Standard_M64ls previous-gen
-Standard_M8ms previous-gen
-Standard_M16ms previous-gen
-Standard_M32ms previous-gen
-Standard_M64ms previous-gen
-Standard_M128ms previous-gen
-Standard_M32ms_v2 previous-gen
-Standard_M64ms_v2 previous-gen
-Standard_M128ms_v2 previous-gen
-Standard_M208ms_v2 previous-gen
-Standard_M416ms_v2 previous-gen
-Standard_M64s previous-gen
-Standard_M128s previous-gen
-Standard_M624s_12_v3 current
-Standard_M48s_1_v3 current
-Standard_M96s_1_v3 current
-Standard_M96s_2_v3 current
-Standard_M176s_3_v3 current
-Standard_M176s_4_v3 current
-Standard_M416s_6_v3 current
-Standard_M416s_8_v2 previous-gen
-Standard_M416s_8_v3 current
-Standard_M64s_v2 previous-gen
-Standard_M128s_v2 previous-gen
-Standard_M208s_v2 previous-gen
-Standard_M416s_v2 previous-gen
-Standard_M12s_v3 current
-Standard_M16s_v3 current
-Standard_M24s_v3 current
-Standard_M32ts previous-gen
-Standard_M32ts_v3 current
+Standard_A5 previous-gen - no -
+Standard_A6 previous-gen - no -
+Standard_A7 previous-gen - no -
+Standard_A8 retired - no -
+Standard_A9 retired - no -
+Standard_A10 retired - no -
+Standard_A11 retired - no -
+Standard_D11 previous-gen - no -
+Standard_D12 previous-gen - no -
+Standard_D13 previous-gen - no -
+Standard_D14 previous-gen - no -
+Standard_D11_v2 appserver-only - no -
+Standard_D12_v2 appserver-only - no -
+Standard_D13_v2 appserver-only - no -
+Standard_D14_v2 appserver-only - no -
+Standard_D15_v2 appserver-only - no -
+Standard_D2_v3 appserver-only - no -
+Standard_D4_v3 appserver-only - no -
+Standard_D8_v3 appserver-only - no -
+Standard_D16_v3 appserver-only - no -
+Standard_D32_v3 appserver-only - no -
+Standard_D64_v3 appserver-only - no -
+Standard_D2ads_v5 current - yes -
+Standard_D4ads_v5 current - yes -
+Standard_D8ads_v5 current - yes -
+Standard_D16ads_v5 current - yes -
+Standard_D32ads_v5 current - yes -
+Standard_D48ads_v5 current - yes -
+Standard_D64ads_v5 current - yes -
+Standard_D96ads_v5 current - yes -
+Standard_D2ads_v6 current 4 yes -
+Standard_D4ads_v6 current 4 yes -
+Standard_D8ads_v6 current 4 yes -
+Standard_D16ads_v6 current 4 yes -
+Standard_D32ads_v6 current 4 yes -
+Standard_D48ads_v6 current 4 yes -
+Standard_D64ads_v6 current 4 yes -
+Standard_D96ads_v6 current 4 yes -
+Standard_D2ads_v7 current 5 no -
+Standard_D4ads_v7 current 5 no -
+Standard_D8ads_v7 current 5 no -
+Standard_D16ads_v7 current 5 no -
+Standard_D32ads_v7 current 5 no -
+Standard_D48ads_v7 current 5 no -
+Standard_D64ads_v7 current 5 no -
+Standard_D96ads_v7 current 5 no -
+Standard_D128ads_v7 current 5 no -
+Standard_D160ads_v7 current 5 no -
+Standard_D2as_v4 previous-gen - no -
+Standard_D4as_v4 previous-gen - no -
+Standard_D8as_v4 previous-gen - no -
+Standard_D16as_v4 previous-gen - no -
+Standard_D32as_v4 previous-gen - no -
+Standard_D48as_v4 previous-gen - no -
+Standard_D64as_v4 previous-gen - no -
+Standard_D96as_v4 previous-gen - no -
+Standard_D2as_v5 current - yes 128
+Standard_D4as_v5 current - yes 128
+Standard_D8as_v5 current - yes 128
+Standard_D16as_v5 current - yes 128
+Standard_D32as_v5 current - yes 128
+Standard_D48as_v5 current - yes 128
+Standard_D64as_v5 current - yes 128
+Standard_D96as_v5 current - yes 128
+Standard_D2as_v6 current 4 yes 128
+Standard_D4as_v6 current 4 yes 128
+Standard_D8as_v6 current 4 yes 128
+Standard_D16as_v6 current 4 yes 128
+Standard_D32as_v6 current 4 yes 128
+Standard_D48as_v6 current 4 yes 128
+Standard_D64as_v6 current 4 yes 128
+Standard_D96as_v6 current 4 yes 128
+Standard_D2as_v7 current 5 no -
+Standard_D4as_v7 current 5 no -
+Standard_D8as_v7 current 5 no -
+Standard_D16as_v7 current 5 no -
+Standard_D32as_v7 current 5 no -
+Standard_D48as_v7 current 5 no -
+Standard_D64as_v7 current 5 no -
+Standard_D96as_v7 current 5 no -
+Standard_D128as_v7 current 5 no -
+Standard_D160as_v7 current 5 no -
+Standard_D2ds_v4 previous-gen - no -
+Standard_D4ds_v4 previous-gen - no -
+Standard_D8ds_v4 previous-gen - no -
+Standard_D16ds_v4 previous-gen - no -
+Standard_D32ds_v4 previous-gen - no -
+Standard_D48ds_v4 previous-gen - no -
+Standard_D64ds_v4 previous-gen - no -
+Standard_D2ds_v5 current - yes -
+Standard_D4ds_v5 current - yes -
+Standard_D8ds_v5 current - yes -
+Standard_D16ds_v5 current - yes -
+Standard_D32ds_v5 current - yes -
+Standard_D48ds_v5 current - yes -
+Standard_D64ds_v5 current - yes -
+Standard_D96ds_v5 current - yes -
+Standard_D2ds_v6 current 4 yes -
+Standard_D4ds_v6 current 4 yes -
+Standard_D8ds_v6 current 4 yes -
+Standard_D16ds_v6 current 4 yes -
+Standard_D32ds_v6 current 4 yes -
+Standard_D48ds_v6 current 4 yes -
+Standard_D64ds_v6 current 4 yes -
+Standard_D96ds_v6 current 4 yes -
+Standard_D128ds_v6 current 4 yes -
+Standard_D2s_v3 previous-gen - no -
+Standard_D4s_v3 previous-gen - no -
+Standard_D8s_v3 previous-gen - no -
+Standard_D16s_v3 previous-gen - no -
+Standard_D32s_v3 previous-gen - no -
+Standard_D48s_v3 previous-gen - no -
+Standard_D64s_v3 previous-gen - no -
+Standard_D2s_v5 current - yes 128
+Standard_D4s_v5 current - yes 128
+Standard_D8s_v5 current - yes 128
+Standard_D16s_v5 current - yes 128
+Standard_D32s_v5 current - yes 128
+Standard_D48s_v5 current - yes 128
+Standard_D64s_v5 current - yes 128
+Standard_D96s_v5 current - yes 128
+Standard_D2s_v6 current 4 yes 128
+Standard_D4s_v6 current 4 yes 128
+Standard_D8s_v6 current 4 yes 128
+Standard_D16s_v6 current 4 yes 128
+Standard_D32s_v6 current 4 yes 128
+Standard_D48s_v6 current 4 yes 128
+Standard_D64s_v6 current 4 yes 128
+Standard_D96s_v6 current 4 yes 128
+Standard_D128s_v6 current 4 yes 128
+Standard_DS11 previous-gen - no -
+Standard_DS12 previous-gen - no -
+Standard_DS13 previous-gen - no -
+Standard_DS14 previous-gen - no -
+Standard_DS11_v2 previous-gen - no -
+Standard_DS12_v2 previous-gen - no -
+Standard_DS13_v2 previous-gen - no -
+Standard_DS14_v2 previous-gen - no -
+Standard_DS15_v2 previous-gen - no -
+Standard_E8-4s_v3 previous-gen - no -
+Standard_E2_v3 appserver-only - no -
+Standard_E4_v3 appserver-only - no -
+Standard_E8_v3 appserver-only - no -
+Standard_E16_v3 appserver-only - no -
+Standard_E32_v3 appserver-only - no -
+Standard_E64_v3 appserver-only - no -
+Standard_E2ads_v5 current - yes -
+Standard_E4ads_v5 current - yes -
+Standard_E8ads_v5 current - yes -
+Standard_E16ads_v5 current - yes -
+Standard_E20ads_v5 current - yes -
+Standard_E32ads_v5 current - yes -
+Standard_E48ads_v5 current - yes -
+Standard_E64ads_v5 current - yes -
+Standard_E96ads_v5 current - yes -
+Standard_E2ads_v6 current 4 yes -
+Standard_E4ads_v6 current 4 yes -
+Standard_E8ads_v6 current 4 yes -
+Standard_E16ads_v6 current 4 yes -
+Standard_E20ads_v6 current 4 yes -
+Standard_E32ads_v6 current 4 yes -
+Standard_E48ads_v6 current 4 yes -
+Standard_E64ads_v6 current 4 yes -
+Standard_E96ads_v6 current 4 yes -
+Standard_E2ads_v7 current 5 no -
+Standard_E4ads_v7 current 5 no -
+Standard_E8ads_v7 current 5 no -
+Standard_E16ads_v7 current 5 no -
+Standard_E32ads_v7 current 5 no -
+Standard_E48ads_v7 current 5 no -
+Standard_E64ads_v7 current 5 no -
+Standard_E96ads_v7 current 5 no -
+Standard_E128ads_v7 current 5 no -
+Standard_E160ads_v7 current 5 no -
+Standard_E2as_v4 previous-gen - no -
+Standard_E4as_v4 previous-gen - no -
+Standard_E8as_v4 previous-gen - no -
+Standard_E16as_v4 previous-gen - no -
+Standard_E20as_v4 previous-gen - no -
+Standard_E32as_v4 previous-gen - no -
+Standard_E48as_v4 previous-gen - no -
+Standard_E64as_v4 previous-gen - no -
+Standard_E96as_v4 previous-gen - no -
+Standard_E2as_v5 current - yes 128
+Standard_E4as_v5 current - yes 128
+Standard_E8as_v5 current - yes 128
+Standard_E16as_v5 current - yes 128
+Standard_E20as_v5 current - yes 128
+Standard_E32as_v5 current - yes 128
+Standard_E48as_v5 current - yes 128
+Standard_E64as_v5 current - yes 128
+Standard_E96as_v5 current - yes 128
+Standard_E2as_v6 current 4 yes 128
+Standard_E4as_v6 current 4 yes 128
+Standard_E8as_v6 current 4 yes 128
+Standard_E16as_v6 current 4 yes 128
+Standard_E20as_v6 current 4 yes 128
+Standard_E32as_v6 current 4 yes 128
+Standard_E48as_v6 current 4 yes 128
+Standard_E64as_v6 current 4 yes 128
+Standard_E96as_v6 current 4 yes 128
+Standard_E2as_v7 current 5 no -
+Standard_E4as_v7 current 5 no -
+Standard_E8as_v7 current 5 no -
+Standard_E16as_v7 current 5 no -
+Standard_E32as_v7 current 5 no -
+Standard_E48as_v7 current 5 no -
+Standard_E64as_v7 current 5 no -
+Standard_E96as_v7 current 5 no -
+Standard_E128as_v7 current 5 no -
+Standard_E160as_v7 current 5 no -
+Standard_E2ds_v4 previous-gen - no -
+Standard_E4ds_v4 previous-gen - no -
+Standard_E8ds_v4 previous-gen - no -
+Standard_E16ds_v4 previous-gen - no -
+Standard_E20ds_v4 previous-gen - no -
+Standard_E32ds_v4 previous-gen - no -
+Standard_E48ds_v4 previous-gen - no -
+Standard_E64ds_v4 previous-gen - no -
+Standard_E2ds_v5 current - yes -
+Standard_E4ds_v5 current - yes -
+Standard_E8ds_v5 current - yes -
+Standard_E16ds_v5 current - yes -
+Standard_E20ds_v5 current - yes -
+Standard_E32ds_v5 current - yes -
+Standard_E48ds_v5 current - yes -
+Standard_E64ds_v5 current - yes -
+Standard_E96ds_v5 current - yes -
+Standard_E2ds_v6 current 4 yes -
+Standard_E4ds_v6 current 4 yes -
+Standard_E8ds_v6 current 4 yes -
+Standard_E16ds_v6 current 4 yes -
+Standard_E20ds_v6 current 4 yes -
+Standard_E32ds_v6 current 4 yes -
+Standard_E48ds_v6 current 4 yes -
+Standard_E64ds_v6 current 4 yes -
+Standard_E96ds_v6 current 4 yes -
+Standard_E128ds_v6 current 4 yes -
+Standard_E192ids_v6 current 4 yes -
+Standard_E192is_v6 current 4 yes 128
+Standard_E2s_v3 previous-gen - no -
+Standard_E4s_v3 previous-gen - no -
+Standard_E8s_v3 previous-gen - no -
+Standard_E16s_v3 previous-gen - no -
+Standard_E20s_v3 previous-gen - no -
+Standard_E32s_v3 previous-gen - no -
+Standard_E48s_v3 previous-gen - no -
+Standard_E64s_v3 previous-gen - no -
+Standard_E2s_v5 current - yes 128
+Standard_E4s_v5 current - yes 128
+Standard_E8s_v5 current - yes 128
+Standard_E16s_v5 current - yes 128
+Standard_E20s_v5 current - yes 128
+Standard_E32s_v5 current - yes 128
+Standard_E48s_v5 current - yes 128
+Standard_E64s_v5 current - yes 128
+Standard_E96s_v5 current - yes 128
+Standard_E2s_v6 current 4 yes 128
+Standard_E4s_v6 current 4 yes 128
+Standard_E8s_v6 current 4 yes 128
+Standard_E16s_v6 current 4 yes 128
+Standard_E20s_v6 current 4 yes 128
+Standard_E32s_v6 current 4 yes 128
+Standard_E48s_v6 current 4 yes 128
+Standard_E64s_v6 current 4 yes 128
+Standard_E96s_v6 current 4 yes 128
+Standard_E128s_v6 current 4 yes 128
+Standard_F1ads_v7 current 5 no -
+Standard_F2ads_v7 current 5 no -
+Standard_F4ads_v7 current 5 no -
+Standard_F8ads_v7 current 5 no -
+Standard_F16ads_v7 current 5 no -
+Standard_F32ads_v7 current 5 no -
+Standard_F48ads_v7 current 5 no -
+Standard_F64ads_v7 current 5 no -
+Standard_F80ads_v7 current 5 no -
+Standard_F1amds_v7 current 5 no -
+Standard_F2amds_v7 current 5 no -
+Standard_F4amds_v7 current 5 no -
+Standard_F8amds_v7 current 5 no -
+Standard_F16amds_v7 current 5 no -
+Standard_F32amds_v7 current 5 no -
+Standard_F48amds_v7 current 5 no -
+Standard_F64amds_v7 current 5 no -
+Standard_F80amds_v7 current 5 no -
+Standard_F1ams_v7 current 5 no -
+Standard_F2ams_v7 current 5 no -
+Standard_F4ams_v7 current 5 no -
+Standard_F8ams_v7 current 5 no -
+Standard_F16ams_v7 current 5 no -
+Standard_F32ams_v7 current 5 no -
+Standard_F48ams_v7 current 5 no -
+Standard_F64ams_v7 current 5 no -
+Standard_F80ams_v7 current 5 no -
+Standard_F1as_v7 current 5 no -
+Standard_F2as_v7 current 5 no -
+Standard_F4as_v7 current 5 no -
+Standard_F8as_v7 current 5 no -
+Standard_F16as_v7 current 5 no -
+Standard_F32as_v7 current 5 no -
+Standard_F48as_v7 current 5 no -
+Standard_F64as_v7 current 5 no -
+Standard_F80as_v7 current 5 no -
+Standard_G1 appserver-only - no -
+Standard_G2 appserver-only - no -
+Standard_G3 appserver-only - no -
+Standard_G4 appserver-only - no -
+Standard_G5 appserver-only - no -
+Standard_GS1 previous-gen - no -
+Standard_GS2 previous-gen - no -
+Standard_GS3 previous-gen - no -
+Standard_GS4 previous-gen - no -
+Standard_GS5 previous-gen - no -
+Standard_M64bds_1_v3 current 4 no 128
+Standard_M96bds_2_v3 current 4 no 128
+Standard_M128bds_3_v3 current 4 no 128
+Standard_M176bds_4_v3 current 4 no 128
+Standard_M16bds_v3 current 4 no 128
+Standard_M32bds_v3 current 4 no 128
+Standard_M48bds_v3 current 4 no 128
+Standard_M64bds_v3 current 4 no 128
+Standard_M96bds_v3 current 4 no 128
+Standard_M128bds_v3 current 4 no 128
+Standard_M176bds_v3 current 4 no 128
+Standard_M16bs_v3 current 4 no 128
+Standard_M32bs_v3 current 4 no 128
+Standard_M48bs_v3 current 4 no 128
+Standard_M64bs_v3 current 4 no 128
+Standard_M96bs_v3 current 4 no 128
+Standard_M128bs_v3 current 4 no 128
+Standard_M176bs_v3 current 4 no 128
+Standard_M32dms_v2 appserver-only - no -
+Standard_M64dms_v2 appserver-only - no -
+Standard_M128dms_v2 appserver-only - no -
+Standard_M624ds_12_v3 current 4 no 128
+Standard_M48ds_1_v3 current 4 no 128
+Standard_M96ds_1_v3 current 4 no 128
+Standard_M96ds_2_v3 current 4 no 128
+Standard_M176ds_3_v3 current 4 no 128
+Standard_M176ds_4_v3 current 4 no 128
+Standard_M416ds_6_v3 current 4 no 128
+Standard_M416ds_8_v3 current 4 no 128
+Standard_M64ds_v2 appserver-only - no -
+Standard_M128ds_v2 appserver-only - no -
+Standard_M12ds_v3 current 4 no 128
+Standard_M24ds_v3 current 4 no 128
+Standard_M192idms_v2 appserver-only - no -
+Standard_M832ids_12_v3 current 4 no 128
+Standard_M832ids_16_v3 current 4 no 128
+Standard_M192ids_v2 appserver-only - no -
+Standard_M192ims_v2 appserver-only - no 128
+Standard_M832is_12_v3 current 4 no 128
+Standard_M832is_16_v3 current 4 no 128
+Standard_M192is_v2 appserver-only - no 128
+Standard_M896ixds_24_v3 current 4 no 128
+Standard_M896ixds_32_v3 current 4 no 128
+Standard_M1792ixds_32_v3 current 4 no 128
+Standard_M832ixs previous-gen - no -
+Standard_M420ixs_v2 appserver-only - no 128
+Standard_M832ixs_v2 previous-gen - no 128
+Standard_M32ls previous-gen - no -
+Standard_M64ls previous-gen - no -
+Standard_M8ms previous-gen - no -
+Standard_M16ms previous-gen - no -
+Standard_M32ms previous-gen - no -
+Standard_M64ms previous-gen - no -
+Standard_M128ms previous-gen - no -
+Standard_M32ms_v2 previous-gen - no 128
+Standard_M64ms_v2 previous-gen - no 128
+Standard_M128ms_v2 previous-gen - no 128
+Standard_M208ms_v2 previous-gen - no -
+Standard_M416ms_v2 previous-gen - no -
+Standard_M64s previous-gen - no -
+Standard_M128s previous-gen - no -
+Standard_M624s_12_v3 current 4 no 128
+Standard_M48s_1_v3 current 4 no 128
+Standard_M96s_1_v3 current 4 no 128
+Standard_M96s_2_v3 current 4 no 128
+Standard_M176s_3_v3 current 4 no 128
+Standard_M176s_4_v3 current 4 no 128
+Standard_M416s_6_v3 current 4 no 128
+Standard_M416s_8_v2 previous-gen - no -
+Standard_M416s_8_v3 current 4 no 128
+Standard_M64s_v2 previous-gen - no 128
+Standard_M128s_v2 previous-gen - no 128
+Standard_M208s_v2 previous-gen - no -
+Standard_M416s_v2 previous-gen - no -
+Standard_M12s_v3 current 4 no 128
+Standard_M16s_v3 current 4 no 128
+Standard_M24s_v3 current 4 no 128
+Standard_M32ts previous-gen - no -
+Standard_M32ts_v3 current 4 no 128

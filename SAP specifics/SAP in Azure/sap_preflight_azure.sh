@@ -193,8 +193,10 @@ if [[ "$OS_ID" == "sles_sap" && "$OS_MAJOR" == "15" && "$SP" -le 7 ]]; then
     pass AZ-010 "note 1928533" "SLES for SAP 15 SP$SP is supported on Azure (up to SP7)"
 elif [[ "$OS_ID" == "sles_sap" && "$OS_MAJOR" == "16" ]]; then
     pass AZ-010 "note 1928533" "SLES for SAP 16 is supported on Azure"
-elif [[ "$OS_ID" == "sles" && "$OS_MAJOR" == "15" ]]; then
-    warn AZ-010 "note 1928533" "Plain SLES 15 SP$SP: supported only up to a given SP and with kernel prerequisites (note 3123142); verify, SLES for SAP is preferred"
+elif [[ "$OS_ID" == "sles" && "$OS_MAJOR" == "15" && "$SP" -le 7 ]]; then
+    warn AZ-010 "note 1928533" "Plain SLES 15 SP$SP is supported on Azure (up to SP7) but with kernel prerequisites from note 3123142 (not reviewed); SLES for SAP is preferred"
+elif [[ "$OS_ID" == "sles" && "$OS_MAJOR" == "16" ]]; then
+    warn AZ-010 "note 1928533" "Plain SLES 16 is supported on Azure with kernel prerequisites from note 3123142 (not reviewed)"
 else
     fail AZ-010 "note 1928533" "Guest OS '$OS_ID $OS_VERSION_ID' not covered by this check"
 fi
@@ -206,9 +208,11 @@ section "VM type"
 
 # Constrained vCPU sizes: Standard_E8-4ds_v5 -> Standard_E8ds_v5 (1928533 "Additional scenarios a")
 BASE_SIZE=$(sed -E 's/^(Standard_[A-Z]+[0-9]+)-[0-9]+/\1/' <<<"$VM_SIZE")
-vm_category=""
+vm_category=""; vm_min_sp="-"; vm_gen2="no"; vm_min_osdisk="-"
 if [[ -r "$VM_LIST" ]]; then
-    vm_category=$(awk -v s="$VM_SIZE" -v b="$BASE_SIZE" '!/^#/ && ($1==s || $1==b) {print $2; exit}' "$VM_LIST")
+    read -r vm_category vm_min_sp vm_gen2 vm_min_osdisk < <(awk -v s="$VM_SIZE" -v b="$BASE_SIZE" \
+        '!/^#/ && ($1==s || $1==b) {print $2, $3, $4, $5; exit}' "$VM_LIST")
+    vm_min_sp="${vm_min_sp:--}"; vm_gen2="${vm_gen2:-no}"; vm_min_osdisk="${vm_min_osdisk:--}"
 else
     warn AZ-020 "note 1928533" "VM list file $VM_LIST not found"
 fi
@@ -219,11 +223,12 @@ if [[ "$PROFILE" == "app" ]]; then
         current)        pass AZ-020 "note 1928533 v204" "$size_label supported for SAP application layer" ;;
         previous-gen)   warn AZ-020 "note 1928533 v204" "$size_label supported but previous generation: SAP recommends migrating to current series" ;;
         appserver-only) warn AZ-020 "note 1928533 v204" "$size_label has no Premium Storage: supported ONLY as application server / dialog instance" ;;
+        retired)        fail AZ-020 "note 1928533 v204" "$size_label has been retired by Microsoft" ;;
         *)              fail AZ-020 "note 1928533 v204" "$size_label is NOT listed as supported for SAP" ;;
     esac
 else
-    if [[ "$vm_category" == "appserver-only" ]]; then
-        fail AZ-020 "note 1928533 v204" "$size_label has no Premium Storage: not valid for a database"
+    if [[ "$vm_category" == "appserver-only" || "$vm_category" == "retired" ]]; then
+        fail AZ-020 "note 1928533 v204" "$size_label ($vm_category) is not valid for a database"
     fi
     hana_entries=0
     [[ -r "$HANA_LIST" ]] && hana_entries=$(grep -cvE '^\s*(#|$)' "$HANA_LIST")
@@ -233,6 +238,42 @@ else
         pass AZ-021 "SAP HANA HW Directory" "$VM_SIZE is in the HANA certified list"
     else
         fail AZ-021 "SAP HANA HW Directory" "$VM_SIZE is NOT in the HANA certified list ($HANA_LIST)"
+    fi
+fi
+
+# Restrictions per VM series from the "Remark" column of 1928533
+if [[ -n "$vm_category" ]]; then
+    if [[ "$vm_min_sp" != "-" && "$OS_MAJOR" == "15" ]]; then
+        if (( SP >= vm_min_sp )); then
+            pass AZ-022 "note 1928533 v204" "This VM series requires at least SLES 15 SP$vm_min_sp (running SP$SP)"
+        else
+            fail AZ-022 "note 1928533 v204" "This VM series requires at least SLES 15 SP$vm_min_sp (running SP$SP)"
+        fi
+    fi
+    if [[ "$vm_gen2" == "yes" ]]; then
+        if [[ -d /sys/firmware/efi ]]; then
+            pass AZ-023 "note 1928533 v204" "VM series supported only as Gen2 VM: VM boots with UEFI (Gen2)"
+        else
+            fail AZ-023 "note 1928533 v204" "VM series supported only as Gen2 VM, but this VM boots with BIOS (Gen1)"
+        fi
+    fi
+    if [[ "$vm_min_osdisk" != "-" ]]; then
+        osdisk_gb="${OSDISK##*;}"
+        if [[ "$osdisk_gb" =~ ^[0-9]+$ ]] && (( osdisk_gb >= vm_min_osdisk )); then
+            pass AZ-024 "note 1928533 v204" "OS disk ${osdisk_gb} GB >= minimum base VHD size ${vm_min_osdisk} GB for this VM series"
+        else
+            fail AZ-024 "note 1928533 v204" "OS disk ${osdisk_gb:-?} GB < minimum base VHD size ${vm_min_osdisk} GB for this VM series"
+        fi
+    fi
+fi
+
+# 1928533: Standard_M832ixs_v2 on SLES 15 SP4 -> kernel 5.14.21-150400.24.55 or later recommended
+if [[ "$VM_SIZE" == "Standard_M832ixs_v2" && "$OS_MAJOR" == "15" && "$SP" == "4" ]]; then
+    krel=$(uname -r); krel="${krel%-*}"
+    if [[ "$(printf '%s\n%s\n' "$krel" "5.14.21-150400.24.55" | sort -V | head -n1)" == "5.14.21-150400.24.55" ]]; then
+        pass AZ-025 "note 1928533 v204" "Kernel $krel >= 5.14.21-150400.24.55 (recommended for Standard_M832ixs_v2)"
+    else
+        warn AZ-025 "note 1928533 v204" "Kernel $krel: update to >= 5.14.21-150400.24.55 recommended for Standard_M832ixs_v2"
     fi
 fi
 
@@ -300,17 +341,18 @@ else
     fail AZ-041 "note 2191498" "Azure Extension for SAP not installed: SAP requires it for support of SAP on Azure VMs"
 fi
 
-# SAP Host Agent >= 7.21 PL47 for the new extension (2191498)
+# SAP Host Agent: >= 7.21 PL47 for the new extension, >= 7.21 PL14 for the old one (2191498)
+if [[ -z "$new_ext" && -n "$old_ext" ]]; then ha_min_pl=14; else ha_min_pl=47; fi
 hostexec=/usr/sap/hostctrl/exe/saphostexec
 if [[ -x "$hostexec" ]]; then
     ha_out=$("$hostexec" -version 2>/dev/null)
     ha_rel=$(awk -F'[[:space:]]+' 'tolower($0) ~ /kernel release/ {print $NF; exit}' <<<"$ha_out")
     ha_pl=$(awk -F'[[:space:]]+' 'tolower($0) ~ /patch number/ {print $NF; exit}' <<<"$ha_out")
     if [[ "$ha_rel" =~ ^[0-9]+$ && "$ha_pl" =~ ^[0-9]+$ ]]; then
-        if (( ha_rel > 721 || (ha_rel == 721 && ha_pl >= 47) )); then
-            pass AZ-043 "note 2191498" "SAP Host Agent $ha_rel PL$ha_pl (>= 7.21 PL47)"
+        if (( ha_rel > 721 || (ha_rel == 721 && ha_pl >= ha_min_pl) )); then
+            pass AZ-043 "note 2191498" "SAP Host Agent $ha_rel PL$ha_pl (>= 7.21 PL$ha_min_pl)"
         else
-            fail AZ-043 "note 2191498" "SAP Host Agent $ha_rel PL$ha_pl < 7.21 PL47 required for the new extension"
+            fail AZ-043 "note 2191498" "SAP Host Agent $ha_rel PL$ha_pl < 7.21 PL$ha_min_pl required for the Azure extension"
         fi
     else
         warn AZ-043 "note 2191498" "Could not read SAP Host Agent version"
