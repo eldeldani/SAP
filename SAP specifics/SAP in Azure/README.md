@@ -7,14 +7,14 @@ Comprobaciones de solo lectura que se lanzan **antes** de instalar SAP HANA o un
 | `sap_preflight_sles.sh` | Sistema operativo: versión/SP, registro, hostname, NTP, saptune, paquetes y problemas conocidos, ajustes HANA, file systems | En la VM, como root |
 | `sap_preflight_azure.sh` | Azure: tamaño de VM soportado y sus restricciones (SP mínimo, Gen2, tamaño de disco de SO), Accelerated Networking, Azure Extension for SAP, discos (tipo, caché, Write Accelerator), reloj PTP | En la VM (usa IMDS, no necesita login). Con `--with-az` confirma además contra ARM |
 | `azure_sap_supported_vm_types.txt` | VMs soportadas para SAP según la nota 1928533 v204, con las restricciones de cada serie | Datos |
-| `azure_hana_certified_vm_types.txt` | Lista de VMs certificadas para HANA (vacía, la mantienes tú desde el SAP HANA Hardware Directory) | Datos |
+| `azure_hana_certified_vm_types.txt` | VMs certificadas para HANA y cargas certificadas (OLTP/OLAP, single node/scale-out, Business One), según el SAP HANA Hardware Directory (exportado el 07.12.2026) | Datos |
 
 ## Uso
 
 ```bash
 # Servidor HANA
 ./sap_preflight_sles.sh  --profile hana --hana-rev 79.04 --json /tmp/$(hostname)_os.json
-./sap_preflight_azure.sh --profile hana --json /tmp/$(hostname)_azure.json
+./sap_preflight_azure.sh --profile hana --hana-workload oltp --json /tmp/$(hostname)_azure.json
 
 # Servidor de aplicación (ASCS / PAS / AAS)
 ./sap_preflight_sles.sh  --profile app
@@ -25,6 +25,7 @@ Opciones útiles:
 
 - `--hana-rev <revisión>` en el script de SO. Comprueba que la revisión de HANA que vas a instalar está soportada en el SP de SLES (nota 2235581). Sin esta opción, solo muestra las revisiones mínimas.
 - `--saptune-solution <nombre>` en el script de SO, para exigir una solución concreta. Por defecto acepta cualquiera de las válidas para el perfil: `hana` → HANA, S4HANA-DBSERVER, NETWEAVER+HANA, S4HANA-APP+DB; `app` → S4HANA-APPSERVER, NETWEAVER, S4HANA-APP+DB, NETWEAVER+HANA.
+- `--hana-workload oltp|oltp-scaleout|olap|olap-scaleout|b1` en el script de Azure: comprueba que la VM está certificada para esa carga (p. ej. `olap` para BW/4HANA).
 - `--with-az` en el script de Azure. Requiere az CLI con sesión iniciada, por ejemplo `az login --identity` con la managed identity de la VM y permiso de lectura sobre el resource group.
 - `NO_COLOR=1` para quitar los colores, por ejemplo cuando la salida va a un fichero de log.
 
@@ -57,4 +58,5 @@ Cuando SAP publique una versión nueva de una nota:
 
 1. Revisar los cambios y ajustar la comprobación correspondiente (buscar el número de nota en el script).
 2. Actualizar la versión en la cabecera del script y en la tabla de arriba.
-3. Para la 1928533, regenerar `azure_sap_supported_vm_types.txt` y cambiar la línea de versión.
+3. Para el SAP HANA Hardware Directory, exportar de nuevo el PDF de "Certified IaaS Platforms / Microsoft Azure" y regenerar `azure_hana_certified_vm_types.txt`.
+4. Para la 1928533, regenerar `azure_sap_supported_vm_types.txt` y cambiar la línea de versión.
