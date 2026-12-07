@@ -1,15 +1,162 @@
-# Azure VM types certified for SAP HANA (one per line).
+# Azure VM types certified for SAP HANA.
 #
 # Source: SAP HANA Hardware Directory -> Certified IaaS Platforms -> Microsoft Azure
 #   https://www.sap.com/dmc/exp/2014-09-02-hana-hardware/enEN/#/solutions?filters=iaas;ve:24
+#   PDF export of 07.12.2026: 279 solutions = 140 VM types + 30 HANA Large
+#   Instance types (S*, listed at the end as comments, not checked).
 #
-# SAP Note 1928533 refers to this directory for HANA; the general Azure VM list
-# (azure_sap_supported_vm_types.txt) is NOT valid for HANA.
+# Format: <VM type> <certified workloads, comma separated>
+#   oltp           OLTP single node (S/4HANA, Suite on HANA)
+#   oltp-scaleout  OLTP scale-out
+#   olap           OLAP single node (BW/4HANA, BW on HANA)
+#   olap-scaleout  OLAP scale-out
+#   b1             SAP Business One only
 #
-# This file is intentionally empty: fill it with the VM types your landscape
-# uses after checking them in the directory (and note the date you checked).
-# While it is empty, sap_preflight_azure.sh --profile hana only raises a WARN.
+# The directory gives names without the "Standard_" prefix; it is added here
+# to match the vmSize reported by Azure. Names are copied as published, even
+# where they differ from note 1928533 (e.g. M832ds_12_v3 vs M832ids_12_v3).
 #
-# Example:
-# Standard_E64ds_v5
-# Standard_M128s_v2
+# To refresh: export the directory again as PDF and regenerate this file.
+Standard_D64_v5 oltp
+Standard_D96_v5 oltp
+Standard_D64d_v5 oltp
+Standard_D96d_v5 oltp
+Standard_D64ds_v5 oltp
+Standard_D96ds_v5 oltp
+Standard_D64ds_v6 oltp
+Standard_D96ds_v6 oltp
+Standard_D128ds_v6 oltp
+Standard_D64s_v5 oltp
+Standard_D96s_v5 oltp
+Standard_D64s_v6 oltp
+Standard_D96s_v6 oltp
+Standard_D128s_v6 oltp
+Standard_DS14_v2 b1
+Standard_E32_v5 oltp
+Standard_E48_v5 oltp
+Standard_E64_v5 oltp
+Standard_E96_v5 oltp
+Standard_E32d_v5 oltp
+Standard_E48d_v5 oltp
+Standard_E64d_v5 oltp
+Standard_E96d_v5 oltp
+Standard_E20ds_v4 oltp,olap
+Standard_E32ds_v4 oltp,olap
+Standard_E48ds_v4 oltp,olap
+Standard_E64ds_v4 oltp,olap
+Standard_E8ds_v5 b1
+Standard_E16ds_v5 b1
+Standard_E20ds_v5 oltp,b1
+Standard_E32ds_v5 oltp,b1
+Standard_E48ds_v5 oltp,b1
+Standard_E64ds_v5 oltp,b1
+Standard_E96ds_v5 oltp,b1
+Standard_E32ds_v6 oltp
+Standard_E48ds_v6 oltp
+Standard_E64ds_v6 oltp
+Standard_E96ds_v6 oltp
+Standard_E128ds_v6 oltp,olap
+Standard_E192ids_v6 oltp,olap
+Standard_E192is_v6 oltp,olap
+Standard_E64s_v3 oltp,olap
+Standard_E20s_v5 oltp
+Standard_E32s_v5 oltp
+Standard_E48s_v5 oltp
+Standard_E64s_v5 oltp
+Standard_E32s_v6 oltp
+Standard_E48s_v6 oltp
+Standard_E64s_v6 oltp
+Standard_E96s_v6 oltp
+Standard_E128s_v6 oltp,olap
+Standard_GS5 olap
+Standard_M64bds_1_v3 oltp,olap
+Standard_M96bds_2_v3 oltp,olap
+Standard_M128bds_3_v3 oltp,olap
+Standard_M176bds_3_v3 oltp,olap
+Standard_M176bds_4_v3 oltp,olap
+Standard_M32bds_v3 oltp
+Standard_M48bds_v3 oltp
+Standard_M64bds_v3 oltp
+Standard_M96bds_v3 oltp
+Standard_M128bds_v3 oltp,olap
+Standard_M176bds_v3 oltp,olap
+Standard_M176bs_3_v3 oltp,olap
+Standard_M32bs_v3 oltp
+Standard_M64bs_v3 oltp
+Standard_M96bs_v3 oltp
+Standard_M128bs_v3 oltp,olap
+Standard_M176bs_v3 oltp,olap
+Standard_M32dms_v2 oltp,olap
+Standard_M64dms_v2 oltp,olap
+Standard_M128dms_v2 oltp,olap
+Standard_M624ds_12_v3 oltp,olap,olap-scaleout
+Standard_M832ds_12_v3 oltp,oltp-scaleout,olap,olap-scaleout
+Standard_M48ds_1_v3 oltp
+Standard_M96ds_1_v3 oltp,olap,olap-scaleout
+Standard_M96ds_2_v3 oltp
+Standard_M176ds_3_v3 oltp,olap,olap-scaleout
+Standard_M176ds_4_v3 oltp,olap,olap-scaleout
+Standard_M416ds_6_v3 oltp,oltp-scaleout,olap,olap-scaleout
+Standard_M416ds_8_v3 oltp,oltp-scaleout,olap,olap-scaleout
+Standard_M64ds_v2 oltp,olap
+Standard_M128ds_v2 oltp,olap,olap-scaleout
+Standard_M48ds_v3 oltp
+Standard_M192idms_v2 oltp,olap,olap-scaleout
+Standard_M832ids_16_v3 oltp,oltp-scaleout,olap,olap-scaleout
+Standard_M192ids_v2 oltp,olap,olap-scaleout
+Standard_M192ims_v2 oltp,olap,olap-scaleout
+Standard_M832is_16_v3 oltp,oltp-scaleout,olap,olap-scaleout
+Standard_M192is_v2 oltp,olap,olap-scaleout
+Standard_M896ixds_24_v3 oltp,oltp-scaleout,olap
+Standard_M896ixds_32_v3 oltp,oltp-scaleout,olap
+Standard_M1792ixds_32_v3 oltp,oltp-scaleout,olap,olap-scaleout
+Standard_M832ixs oltp,oltp-scaleout,olap
+Standard_M832ixs_v2 oltp,oltp-scaleout,olap
+Standard_M16lds_v4 oltp
+Standard_M32lds_v4 oltp
+Standard_M48lds_v4 oltp
+Standard_M64lds_v4 oltp,olap
+Standard_M96lds_v4 oltp,olap
+Standard_M128lds_v4 oltp,olap
+Standard_M192lds_v4 oltp,olap
+Standard_M256lds_v4 oltp,olap
+Standard_M32ls oltp,olap,b1
+Standard_M64ls oltp,olap,b1
+Standard_M16ls_v4 oltp
+Standard_M32ls_v4 oltp
+Standard_M48ls_v4 oltp
+Standard_M64ls_v4 oltp,olap
+Standard_M96ls_v4 oltp,olap
+Standard_M128ls_v4 oltp,olap
+Standard_M192ls_v4 oltp,olap
+Standard_M256ls_v4 oltp,olap
+Standard_M64ms oltp,olap
+Standard_M128ms oltp,olap
+Standard_M32ms_v2 oltp,olap
+Standard_M64ms_v2 oltp,olap
+Standard_M128ms_v2 oltp,olap
+Standard_M208ms_v2 oltp,olap
+Standard_M416ms_v2 oltp,oltp-scaleout,olap,olap-scaleout
+Standard_M64s oltp,olap,b1
+Standard_M128s oltp,olap,olap-scaleout
+Standard_M624s_12_v3 oltp,olap,olap-scaleout
+Standard_M832s_12_v3 oltp,oltp-scaleout,olap,olap-scaleout
+Standard_M48s_1_v3 oltp
+Standard_M96s_1_v3 oltp,olap,olap-scaleout
+Standard_M96s_2_v3 oltp
+Standard_M176s_2_v3 oltp,olap,olap-scaleout
+Standard_M176s_3_v3 oltp,olap,olap-scaleout
+Standard_M176s_4_v3 oltp,olap,olap-scaleout
+Standard_M416s_6_v3 oltp,oltp-scaleout,olap,olap-scaleout
+Standard_M416s_8_v2 oltp,oltp-scaleout,olap,olap-scaleout
+Standard_M416s_8_v3 oltp,olap,olap-scaleout
+Standard_M64s_v2 oltp,olap
+Standard_M128s_v2 oltp,olap,olap-scaleout
+Standard_M208s_v2 oltp,olap
+Standard_M416s_v2 oltp,oltp-scaleout,olap,olap-scaleout
+Standard_M16s_v3 oltp
+Standard_M32ts oltp,olap,b1
+Standard_M32ts_v3 oltp
+
+# HANA Large Instances (bare metal, not Azure VMs) - not used by the check:
+# S144 S144m S192 S192m S224 S224M S224OM S224OO S224OOM S224OOO S384 S384m S384xm S448 S448A S448M S448MA S448OM S576m S672 S672M S672OM S72 S72m S768m S896 S896M S896OM S96 S960m

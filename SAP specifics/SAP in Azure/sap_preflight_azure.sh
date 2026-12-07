@@ -33,6 +33,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROFILE=""
 JSON_FILE=""
 WITH_AZ=0
+HANA_WORKLOAD=""
 VM_LIST="$SCRIPT_DIR/azure_sap_supported_vm_types.txt"
 HANA_LIST="$SCRIPT_DIR/azure_hana_certified_vm_types.txt"
 FAILURES=0
@@ -63,6 +64,8 @@ Options:
                          (az must be installed and logged in, e.g. az login --identity)
   --vm-list <file>       VM types file (default: azure_sap_supported_vm_types.txt)
   --hana-list <file>     HANA certified VM types (default: azure_hana_certified_vm_types.txt)
+  --hana-workload <w>    Workload the HANA VM must be certified for:
+                         oltp | oltp-scaleout | olap | olap-scaleout | b1
   --json <file>          Also write the results as JSON to <file>
   -h, --help             Display this help text
 
@@ -118,12 +121,17 @@ while [[ $# -gt 0 ]]; do
         --with-az)   WITH_AZ=1; shift ;;
         --vm-list)   VM_LIST="${2:-}"; shift 2 ;;
         --hana-list) HANA_LIST="${2:-}"; shift 2 ;;
+        --hana-workload) HANA_WORKLOAD="${2:-}"; shift 2 ;;
         --json)      JSON_FILE="${2:-}"; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage; exit 3 ;;
     esac
 done
 [[ "$PROFILE" == "hana" || "$PROFILE" == "app" ]] || { echo "--profile hana|app is required" >&2; usage; exit 3; }
+case "$HANA_WORKLOAD" in
+    ""|oltp|oltp-scaleout|olap|olap-scaleout|b1) ;;
+    *) echo "--hana-workload must be oltp, oltp-scaleout, olap, olap-scaleout or b1" >&2; exit 3 ;;
+esac
 have python3 || { echo "python3 is required (part of the SLES 15 base system)" >&2; exit 3; }
 
 printf 'SAP pre-installation check (Azure) - host %s - profile %s - %s\n' \
@@ -238,12 +246,22 @@ else
     fi
     hana_entries=0
     [[ -r "$HANA_LIST" ]] && hana_entries=$(grep -cvE '^\s*(#|$)' "$HANA_LIST")
+    hana_workloads=""
+    [[ -r "$HANA_LIST" ]] && hana_workloads=$(awk -v s="$VM_SIZE" '!/^#/ && $1==s {print $2; exit}' "$HANA_LIST")
     if (( hana_entries == 0 )); then
         warn AZ-021 "SAP HANA HW Directory" "HANA certified list ($HANA_LIST) is empty: verify $VM_SIZE manually in the SAP HANA Hardware Directory"
-    elif grep -qE "^\s*$VM_SIZE(\s|$)" "$HANA_LIST"; then
-        pass AZ-021 "SAP HANA HW Directory" "$VM_SIZE is in the HANA certified list"
+    elif [[ -z "$hana_workloads" ]]; then
+        fail AZ-021 "SAP HANA HW Directory" "$VM_SIZE is NOT certified for SAP HANA (not in $HANA_LIST)"
+    elif [[ -n "$HANA_WORKLOAD" ]]; then
+        if [[ ",$hana_workloads," == *",$HANA_WORKLOAD,"* ]]; then
+            pass AZ-021 "SAP HANA HW Directory" "$VM_SIZE certified for HANA workload $HANA_WORKLOAD (certified: $hana_workloads)"
+        else
+            fail AZ-021 "SAP HANA HW Directory" "$VM_SIZE is NOT certified for HANA workload $HANA_WORKLOAD (certified only: $hana_workloads)"
+        fi
+    elif [[ "$hana_workloads" == "b1" ]]; then
+        fail AZ-021 "SAP HANA HW Directory" "$VM_SIZE is certified for SAP Business One only"
     else
-        fail AZ-021 "SAP HANA HW Directory" "$VM_SIZE is NOT in the HANA certified list ($HANA_LIST)"
+        pass AZ-021 "SAP HANA HW Directory" "$VM_SIZE certified for SAP HANA: $hana_workloads (use --hana-workload to check yours)"
     fi
 fi
 
