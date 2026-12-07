@@ -459,7 +459,15 @@ lun_mounts() {  # mount points that live on the disk with this LUN
     lsblk -nro MOUNTPOINT "$dev" 2>/dev/null | grep -v '^$' | sort -u | paste -sd, - | sed 's/^$/-/'
 }
 
-wa_any=0; rw_disks=""; std_disks=""
+# Caching / Write Accelerator rules are evaluated per file system, using the
+# mount points found on each LUN (LVM included):
+#   /hana/data, /hana/log  -> ReadWrite caching never allowed (FAIL)
+#   /hana/log on Premium SSD (v1) in M-series -> Write Accelerator expected
+#   Write Accelerator on anything other than /hana/log -> not intended (WARN)
+#   other file systems (/hana/shared, /usr/sap, ...) -> no caching rule here
+rw_dblog=""; rw_unknown=""; std_disks=""
+log_premium=""; log_no_wa=""; wa_other=""
+is_true() { [[ "$1" == "True" || "$1" == "true" ]]; }
 if [[ -z "$DATADISKS" ]]; then
     warn AZ-051 "MS docs" "No data disks attached (SAP / database file systems should be on data disks)"
 else
@@ -468,19 +476,28 @@ else
         IFS=';' read -r lun name caching type size wa <<<"$d"
         mounts=$(lun_mounts "$lun")
         info AZ-051 "LUN $lun $name: $type ${size}GB caching=$caching WA=$wa mounts=${mounts:-?}"
-        [[ "$wa" == "True" || "$wa" == "true" ]] && wa_any=1
-        [[ "$caching" == "ReadWrite" ]] && rw_disks+="lun$lun "
+        on_dblog=0; on_log=0
+        [[ ",$mounts," =~ ,/hana/(data|log)(/[^,]*)?, ]] && on_dblog=1
+        [[ ",$mounts," =~ ,/hana/log(/[^,]*)?, ]] && on_log=1
+        if [[ "$caching" == "ReadWrite" ]]; then
+            if (( on_dblog == 1 )); then rw_dblog+="lun$lun($mounts) "
+            elif [[ "$mounts" == "?" || "$mounts" == "-" || -z "$mounts" ]]; then rw_unknown+="lun$lun "
+            fi
+        fi
+        if (( on_log == 1 )) && [[ "$type" == "Premium_LRS" || "$type" == "Premium_ZRS" ]]; then
+            log_premium+="lun$lun "
+            is_true "$wa" || log_no_wa+="lun$lun "
+        fi
+        if is_true "$wa" && (( on_log == 0 )); then wa_other+="lun$lun(${mounts:-?}) "; fi
         [[ "$type" == "Standard_LRS" || "$type" == "StandardSSD_LRS" || "$type" == "StandardSSD_ZRS" ]] && std_disks+="lun$lun($type) "
     done
 
-    if [[ -n "$rw_disks" ]]; then
-        if [[ "$PROFILE" == "hana" ]]; then
-            fail AZ-052 "MS docs" "Data disks with ReadWrite caching: ${rw_disks% } (never for HANA data/log)"
-        else
-            warn AZ-052 "MS docs" "Data disks with ReadWrite caching: ${rw_disks% } (not recommended for DBMS / SAP file systems)"
-        fi
+    if [[ -n "$rw_dblog" ]]; then
+        fail AZ-052 "MS docs" "ReadWrite caching on HANA data/log disks: ${rw_dblog% } (must be None or ReadOnly for data, None for log)"
+    elif [[ -n "$rw_unknown" ]]; then
+        warn AZ-052 "MS docs" "ReadWrite caching on disks with no known mount point: ${rw_unknown% } (check they will not hold HANA data/log)"
     else
-        pass AZ-052 "MS docs" "No data disk uses ReadWrite caching"
+        pass AZ-052 "MS docs" "No ReadWrite caching on HANA data/log disks"
     fi
 
     if [[ -n "$std_disks" ]]; then
@@ -493,12 +510,15 @@ else
         pass AZ-053 "note 1928533" "All data disks are Premium SSD / Premium SSD v2 / Ultra"
     fi
 
-    if [[ "$PROFILE" == "hana" && "$VM_SIZE" == Standard_M* ]] && grep -q 'Premium_LRS' <<<"$DATADISKS"; then
-        if (( wa_any == 1 )); then
-            pass AZ-054 "MS docs" "Write Accelerator enabled on at least one disk (expected for /hana/log on M-series)"
+    if [[ "$VM_SIZE" == Standard_M* && -n "$log_premium" ]]; then
+        if [[ -z "$log_no_wa" ]]; then
+            pass AZ-054 "MS docs" "Write Accelerator enabled on all /hana/log Premium SSD disks: ${log_premium% }"
         else
-            warn AZ-054 "MS docs" "M-series with Premium SSD and no Write Accelerator: /hana/log on Premium SSD needs WA"
+            warn AZ-054 "MS docs" "M-series: /hana/log Premium SSD disks without Write Accelerator: ${log_no_wa% }"
         fi
+    fi
+    if [[ -n "$wa_other" ]]; then
+        warn AZ-055 "MS docs" "Write Accelerator enabled on disks not used for /hana/log: ${wa_other% } (WA is intended for /hana/log only)"
     fi
 fi
 
