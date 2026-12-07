@@ -54,8 +54,9 @@ Usage:
 Options:
   --profile hana|app         hana = SAP HANA database host
                              app  = S/4HANA / NetWeaver application server (ASCS, PAS, AAS)
-  --saptune-solution <name>  saptune solution expected (default: HANA for hana,
-                             S4HANA-APPSERVER for app)
+  --saptune-solution <name>  saptune solution expected. Default: any of
+                             hana: HANA, S4HANA-DBSERVER, NETWEAVER+HANA, S4HANA-APP+DB
+                             app:  S4HANA-APPSERVER, NETWEAVER, S4HANA-APP+DB, NETWEAVER+HANA
   --hana-rev <rev>           HANA 2.0 revision to be installed (e.g. 59.17, 79.04, 85)
                              to check it against the SLES SP (note 2235581)
   --json <file>              Also write the results as JSON to <file>
@@ -124,9 +125,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Accepted saptune solutions per profile (overridden by --saptune-solution)
 case "$PROFILE" in
-    hana) SAPTUNE_SOLUTION="${SAPTUNE_SOLUTION:-HANA}" ;;
-    app)  SAPTUNE_SOLUTION="${SAPTUNE_SOLUTION:-S4HANA-APPSERVER}" ;;
+    hana) SAPTUNE_ACCEPTED="${SAPTUNE_SOLUTION:-HANA S4HANA-DBSERVER NETWEAVER+HANA S4HANA-APP+DB}" ;;
+    app)  SAPTUNE_ACCEPTED="${SAPTUNE_SOLUTION:-S4HANA-APPSERVER NETWEAVER S4HANA-APP+DB NETWEAVER+HANA}" ;;
     *) echo "--profile hana|app is required" >&2; usage; exit 3 ;;
 esac
 
@@ -142,9 +144,10 @@ printf 'SAP pre-installation check (SLES 15) - host %s - profile %s - %s\n' \
 # ---------------------------------------------------------------------------
 section "Operating system"
 
-OS_ID=""; OS_VERSION_ID=""; OS_PRETTY=""
+OS_ID=""; OS_VERSION_ID=""; OS_PRETTY=""; OS_VARIANT=""
 if [[ -r "$OS_RELEASE_FILE" ]]; then
     OS_ID=$(. "$OS_RELEASE_FILE"; echo "${ID:-}")
+    OS_VARIANT=$(. "$OS_RELEASE_FILE"; echo "${VARIANT_ID:-}")
     OS_VERSION_ID=$(. "$OS_RELEASE_FILE"; echo "${VERSION_ID:-}")
     OS_PRETTY=$(. "$OS_RELEASE_FILE"; echo "${PRETTY_NAME:-}")
 fi
@@ -158,8 +161,11 @@ if [[ "$OS_MAJOR" != "15" ]] || [[ "$OS_ID" != "sles" && "$OS_ID" != "sles_sap" 
     exit 2
 fi
 
-if [[ "$OS_ID" == "sles_sap" ]]; then
-    pass OS-001 2578899 "$OS_PRETTY (SLES for SAP Applications)"
+# SLES for SAP 15 reports ID="sles" + VARIANT_ID="sles-sap"; the base product
+# link /etc/products.d/baseproduct -> SLES_SAP.prod confirms it.
+base_product=$(basename "$(readlink -f "${PREFLIGHT_PRODUCTS_DIR:-/etc/products.d}/baseproduct" 2>/dev/null)" 2>/dev/null)
+if [[ "$OS_ID" == "sles_sap" || "$OS_VARIANT" == "sles-sap" || "$base_product" == "SLES_SAP.prod" ]]; then
+    pass OS-001 2578899 "$OS_PRETTY - SLES for SAP Applications (VARIANT_ID=${OS_VARIANT:-n/a}, baseproduct=${base_product:-n/a})"
 else
     warn OS-001 2235581 "$OS_PRETTY is plain SLES; SAP strongly recommends SLES for SAP Applications"
 fi
@@ -200,6 +206,28 @@ if [[ "$PROFILE" == "hana" ]]; then
 else
     pass OS-002 2578899 "SLES 15 SP$SP (any SP officially released by SUSE is allowed; latest SP recommended)"
 fi
+
+# Running kernel as RPM VERSION-RELEASE (e.g. 6.4.0-150700.53.31.1). uname -r
+# omits the last release field (6.4.0-150700.53.31-default), so the RPM owning
+# the running kernel image is preferred; uname is the fallback.
+UNAME_R=$(uname -r)
+KERNEL_FLAVOR="${UNAME_R##*-}"
+KERNEL_VER=$(rpm -q --qf '%{VERSION}-%{RELEASE}\n' -f "/boot/vmlinuz-$UNAME_R" 2>/dev/null | grep -v 'not owned' | head -n1)
+KERNEL_FROM_UNAME=0
+if [[ -z "$KERNEL_VER" ]]; then
+    KERNEL_VER="${UNAME_R%-*}"; KERNEL_FROM_UNAME=1
+fi
+
+# kernel_ge THRESHOLD -> running kernel >= THRESHOLD (RPM style)
+kernel_ge() {
+    local thr="$1" kn tn
+    if (( KERNEL_FROM_UNAME == 1 )); then
+        kn=$(awk -F. '{print NF}' <<<"${KERNEL_VER#*-}")
+        tn=$(awk -F. '{print NF}' <<<"${thr#*-}")
+        (( tn > kn )) && thr="${thr%.*}"
+    fi
+    ver_ge "$KERNEL_VER" "$thr"
+}
 
 # Registration / support contract (2578899: "Requirements for support")
 if have SUSEConnect; then
@@ -311,7 +339,14 @@ else
 
     if [[ $EUID -eq 0 ]]; then
         applied=$(saptune solution applied 2>/dev/null || saptune solution enabled 2>/dev/null || true)
-        if grep -qw "$SAPTUNE_SOLUTION" <<<"$applied"; then
+        # exact token match ("HANA" must not match "NETWEAVER+HANA")
+        SAPTUNE_SOLUTION=""
+        for tok in $applied; do
+            for acc in $SAPTUNE_ACCEPTED; do
+                [[ "$tok" == "$acc" ]] && SAPTUNE_SOLUTION="$tok" && break 2
+            done
+        done
+        if [[ -n "$SAPTUNE_SOLUTION" ]]; then
             if saptune solution verify "$SAPTUNE_SOLUTION" >/tmp/.saptune_verify.$$ 2>&1; then
                 pass OS-022 1275776 "saptune solution $SAPTUNE_SOLUTION applied and compliant"
             else
@@ -319,7 +354,7 @@ else
             fi
             rm -f /tmp/.saptune_verify.$$
         else
-            fail OS-022 1275776 "saptune solution $SAPTUNE_SOLUTION not applied (applied: ${applied:-none})"
+            fail OS-022 1275776 "No suitable saptune solution applied for profile $PROFILE (applied: ${applied:-none}; accepted: ${SAPTUNE_ACCEPTED// /, })"
         fi
         if [[ "$PROFILE" == "hana" ]]; then
             if saptune note verify 2684254 >/dev/null 2>&1; then
@@ -400,16 +435,15 @@ if [[ "$SP" == "2" || "$SP" == "3" ]]; then
     fi
 fi
 
-kernel_rel=$(uname -r)
-kernel_rel="${kernel_rel%-*}"   # strip flavour (-default / -azure)
+kernel_rel="$KERNEL_VER"
 if [[ "$SP" == "2" && "$PROFILE" == "hana" ]]; then
-    if ver_ge "$kernel_rel" "5.3.18-24.24.1"; then
+    if kernel_ge "5.3.18-24.24.1"; then
         pass OS-038 2684254 "Kernel $kernel_rel >= 5.3.18-24.24.1"
     else
         fail OS-038 2684254 "Kernel $kernel_rel < 5.3.18-24.24.1 required for HANA on SP2"
     fi
 elif [[ "$SP" == "4" && "$PROFILE" == "hana" && "$(uname -m)" == "ppc64le" ]]; then
-    if ver_ge "$kernel_rel" "5.14.21-150400.24.11.1"; then
+    if kernel_ge "5.14.21-150400.24.11.1"; then
         pass OS-038 2578899 "Kernel $kernel_rel >= 5.14.21-150400.24.11.1"
     else
         fail OS-038 2578899 "Kernel $kernel_rel: GA SP4 kernel on IBM Power blocks/crashes HANA (__kernel_clock_gettime)"
@@ -505,9 +539,45 @@ if [[ "$PROFILE" == "hana" ]]; then
     else
         fail HDB-002 2684254 "Transparent huge pages = ${thp:-unknown}, expected $expected_thp for SP$SP"
     fi
+    # SUSE TID 000022286 (referenced by 2578899): swap usage / hangs with
+    # THP=madvise on multi-NUMA systems, SLES 15 SP5-SP7. Fixed kernels:
+    #   SP5 kernel-default-5.14.21-150500.55.136.1
+    #   SP6 kernel-default-6.4.0-150600.23.87.1
+    #   SP7 kernel-default-6.4.0-150700.53.31.1
+    # On a fixed kernel the workaround (defrag=never, khugepaged/defrag=0,
+    # saptune note HotFix000022286) must be reverted: defrag=madvise, khugepaged/defrag=1.
     numa_nodes=$(ls -d /sys/devices/system/node/node[0-9]* 2>/dev/null | wc -l)
-    if (( SP >= 5 )) && [[ "$thp" == "madvise" ]] && (( numa_nodes > 1 )); then
-        warn HDB-003 2578899 "THP=madvise on SP$SP with $numa_nodes NUMA nodes: known swap/hang issue, check SUSE TID 22286"
+    case "$SP" in
+        5) thp_fix_kernel="5.14.21-150500.55.136.1" ;;
+        6) thp_fix_kernel="6.4.0-150600.23.87.1" ;;
+        7) thp_fix_kernel="6.4.0-150700.53.31.1" ;;
+        *) thp_fix_kernel="" ;;
+    esac
+    thp_defrag=$(grep -o '\[[^]]*\]' /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null | tr -d '[]')
+    khp_defrag=$(cat /sys/kernel/mm/transparent_hugepage/khugepaged/defrag 2>/dev/null)
+    if [[ -n "$thp_fix_kernel" && "$thp" == "madvise" ]]; then
+        if (( numa_nodes <= 1 )); then
+            pass HDB-003 "SUSE TID 22286" "Single NUMA node: not affected by the THP swap/hang issue"
+        else
+            if [[ "$KERNEL_FLAVOR" != "default" ]]; then
+                warn HDB-003 "SUSE TID 22286" "Kernel flavour '$KERNEL_FLAVOR': fixed versions are only published for kernel-default, verify manually"
+            fi
+            workaround=0
+            [[ "$thp_defrag" == "never" || "$khp_defrag" == "0" ]] && workaround=1
+            if kernel_ge "$thp_fix_kernel"; then
+                if (( workaround == 1 )); then
+                    warn HDB-003 "SUSE TID 22286" "Kernel $KERNEL_VER is fixed but the workaround is still active (defrag=$thp_defrag, khugepaged/defrag=$khp_defrag): revert it (saptune note revert HotFix000022286 if saptune < 3.2.3)"
+                else
+                    pass HDB-003 "SUSE TID 22286" "Kernel $KERNEL_VER >= $thp_fix_kernel (THP fix), defrag=$thp_defrag, khugepaged/defrag=$khp_defrag"
+                fi
+            else
+                if (( workaround == 1 )); then
+                    warn HDB-003 "SUSE TID 22286" "Kernel $KERNEL_VER < $thp_fix_kernel with $numa_nodes NUMA nodes; THP defrag workaround active. Install the fixed kernel and revert the workaround"
+                else
+                    fail HDB-003 "SUSE TID 22286" "Kernel $KERNEL_VER < $thp_fix_kernel with $numa_nodes NUMA nodes and THP=madvise: risk of swap/hangs. Install the fixed kernel"
+                fi
+            fi
+        fi
     fi
 
     ksm=$(cat /sys/kernel/mm/ksm/run 2>/dev/null || echo 0)
@@ -539,7 +609,7 @@ if [[ "$PROFILE" == "hana" ]]; then
             pass HDB-006 2684254 "Intel TSX enabled"
         elif grep -Eq 'tsx=(on|auto)' /proc/cmdline; then
             info HDB-006 "tsx= set on the kernel command line but TSX not visible: CPU affected by TAA or not exposed by the hypervisor"
-        elif ! ver_ge "$kernel_rel" "$tsx_auto_kernel"; then
+        elif ! kernel_ge "$tsx_auto_kernel"; then
             warn HDB-006 2684254 "Intel TSX off by default in kernel $kernel_rel: update to >= $tsx_auto_kernel or add kernel parameter tsx=auto"
         else
             info HDB-006 "Kernel defaults to tsx=auto but TSX not visible: CPU affected by TAA or not exposed by the hypervisor"

@@ -24,7 +24,7 @@ Comprobaciones de solo lectura que se lanzan **antes** de instalar SAP HANA o un
 Opciones útiles:
 
 - `--hana-rev <revisión>` en el script de SO. Comprueba que la revisión de HANA que vas a instalar está soportada en el SP de SLES (nota 2235581). Sin esta opción, solo muestra las revisiones mínimas.
-- `--saptune-solution <nombre>` en el script de SO, si usas otra solución distinta de `HANA` / `S4HANA-APPSERVER` (p. ej. `NETWEAVER`, `S4HANA-APP+DB`).
+- `--saptune-solution <nombre>` en el script de SO, para exigir una solución concreta. Por defecto acepta cualquiera de las válidas para el perfil: `hana` → HANA, S4HANA-DBSERVER, NETWEAVER+HANA, S4HANA-APP+DB; `app` → S4HANA-APPSERVER, NETWEAVER, S4HANA-APP+DB, NETWEAVER+HANA.
 - `--with-az` en el script de Azure. Requiere az CLI con sesión iniciada, por ejemplo `az login --identity` con la managed identity de la VM y permiso de lectura sobre el resource group.
 - `NO_COLOR=1` para quitar los colores, por ejemplo cuando la salida va a un fichero de log.
 
@@ -46,6 +46,8 @@ WARN  [AZ-041] Only the OLD Enhanced Monitoring extension is installed: ... (not
 | 2235581 HANA supported OS | v93 (27.10.2026) | SP de SLES 15 soportados y revisión mínima por SPS de HANA |
 | 1928533 SAP on Azure: supported products and VM types | v204 (03.12.2026) | SO soportados en Azure, lista de VMs y restricciones por serie |
 | 2191498 Azure Enhanced Monitoring (Linux) | v5 (21.03.2022) | Azure Extension for SAP, Host Agent ≥ 7.21 PL47 |
+
+Además se usa el SUSE TID 000022286 (THP y swap/cuelgues en sistemas multi-NUMA, SLES 15 SP5-SP7), revisado el 07.12.2026: kernels corregidos y reversión del workaround.
 
 Las comprobaciones que citan notas **no revisadas** (611361, 1597355, 3139184, 1275776, 2015553, 3123142) o documentación de Microsoft solo están para avisar. Conviene validarlas contra esas notas.
 
