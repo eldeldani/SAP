@@ -1,0 +1,15 @@
+# Azure VM types certified for SAP HANA (one per line).
+#
+# Source: SAP HANA Hardware Directory -> Certified IaaS Platforms -> Microsoft Azure
+#   https://www.sap.com/dmc/exp/2014-09-02-hana-hardware/enEN/#/solutions?filters=iaas;ve:24
+#
+# SAP Note 1928533 refers to this directory for HANA; the general Azure VM list
+# (azure_sap_supported_vm_types.txt) is NOT valid for HANA.
+#
+# This file is intentionally empty: fill it with the VM types your landscape
+# uses after checking them in the directory (and note the date you checked).
+# While it is empty, sap_preflight_azure.sh --profile hana only raises a WARN.
+#
+# Example:
+# Standard_E64ds_v5
+# Standard_M128s_v2

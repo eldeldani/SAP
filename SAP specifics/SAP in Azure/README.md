@@ -1,0 +1,58 @@
+# Prechecks SAP en Azure (SLES 15)
+
+Comprobaciones de solo lectura que se lanzan **antes** de instalar SAP HANA o un servidor de aplicación S/4HANA / NetWeaver sobre una VM de Azure con SLES 15. No modifican nada: solo informan.
+
+| Script | Qué revisa | Dónde se ejecuta |
+|---|---|---|
+| `sap_preflight_sles.sh` | Sistema operativo: versión/SP, registro, hostname, NTP, saptune, paquetes y problemas conocidos, ajustes HANA, file systems | En la VM, como root |
+| `sap_preflight_azure.sh` | Azure: tamaño de VM soportado y sus restricciones (SP mínimo, Gen2, tamaño de disco de SO), Accelerated Networking, Azure Extension for SAP, discos (tipo, caché, Write Accelerator), reloj PTP | En la VM (usa IMDS, no necesita login). Con `--with-az` confirma además contra ARM |
+| `azure_sap_supported_vm_types.txt` | VMs soportadas para SAP según la nota 1928533 v204, con las restricciones de cada serie | Datos |
+| `azure_hana_certified_vm_types.txt` | Lista de VMs certificadas para HANA (vacía, la mantienes tú desde el SAP HANA Hardware Directory) | Datos |
+
+## Uso
+
+```bash
+# Servidor HANA
+./sap_preflight_sles.sh  --profile hana --hana-rev 79.04 --json /tmp/$(hostname)_os.json
+./sap_preflight_azure.sh --profile hana --json /tmp/$(hostname)_azure.json
+
+# Servidor de aplicación (ASCS / PAS / AAS)
+./sap_preflight_sles.sh  --profile app
+./sap_preflight_azure.sh --profile app --with-az
+```
+
+Opciones útiles:
+
+- `--hana-rev <revisión>` en el script de SO. Comprueba que la revisión de HANA que vas a instalar está soportada en el SP de SLES (nota 2235581). Sin esta opción, solo muestra las revisiones mínimas.
+- `--saptune-solution <nombre>` en el script de SO, si usas otra solución distinta de `HANA` / `S4HANA-APPSERVER` (p. ej. `NETWEAVER`, `S4HANA-APP+DB`).
+- `--with-az` en el script de Azure. Requiere az CLI con sesión iniciada, por ejemplo `az login --identity` con la managed identity de la VM y permiso de lectura sobre el resource group.
+- `NO_COLOR=1` para quitar los colores, por ejemplo cuando la salida va a un fichero de log.
+
+Códigos de salida: `0` todo PASS, `1` hay algún WARN, `2` hay algún FAIL, `3` error de uso. Con estos códigos se puede usar como gate en Ansible o en un pipeline.
+
+Cada línea indica el ID de la comprobación y la nota o fuente en la que se basa:
+
+```
+FAIL  [OS-031] insserv-compat missing (HANA / hostagent installation fails without it) (note 2578899)
+WARN  [AZ-041] Only the OLD Enhanced Monitoring extension is installed: ... (note 2191498)
+```
+
+## Notas SAP en las que se basa
+
+| Nota | Versión revisada | Uso |
+|---|---|---|
+| 2578899 SLES 15 Installation Note | v56 (22.01.2026) | Requisitos generales y problemas conocidos (uuidd, insserv-compat, glibc, psmisc, sssd, XFS barrier, hostname, NTP...) |
+| 2684254 HANA recommended OS settings SLES 15 | v30 (22.07.2026) | NUMA, THP, KSM, governor, TSX, kernels mínimos |
+| 2235581 HANA supported OS | v93 (27.10.2026) | SP de SLES 15 soportados y revisión mínima por SPS de HANA |
+| 1928533 SAP on Azure: supported products and VM types | v204 (03.12.2026) | SO soportados en Azure, lista de VMs y restricciones por serie |
+| 2191498 Azure Enhanced Monitoring (Linux) | v5 (21.03.2022) | Azure Extension for SAP, Host Agent ≥ 7.21 PL47 |
+
+Las comprobaciones que citan notas **no revisadas** (611361, 1597355, 3139184, 1275776, 2015553, 3123142) o documentación de Microsoft solo están para avisar. Conviene validarlas contra esas notas.
+
+## Mantenimiento
+
+Cuando SAP publique una versión nueva de una nota:
+
+1. Revisar los cambios y ajustar la comprobación correspondiente (buscar el número de nota en el script).
+2. Actualizar la versión en la cabecera del script y en la tabla de arriba.
+3. Para la 1928533, regenerar `azure_sap_supported_vm_types.txt` y cambiar la línea de versión.
