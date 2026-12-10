@@ -1,1721 +1,929 @@
 #!/bin/bash
-# Do not exit the script automatically if a command returns non-zero.
-# Some functions intentionally return non-zero to indicate partial failures
-# but we need the caller loops to continue. Ensure 'errexit' is disabled.
 # This script allows you to manage SAP instances and associated databases on a host.
 # Created by Daniel Munoz
 # For usage information, run:
-#   sap_instances.sh
-# sap_instances.sh <command> [<option>]
-
-# Output
-exec > >(tee -a /tmp/sap_instances.sh.log) 2>&1
-
-# Set TERM variable to xterm-256color for better color support in terminal output
-export TERM=xterm-256color
+#   sap_instances.sh help
+#   sap_instances.sh [--dry-run] <command> [<option>]
+#
+# 'errexit' is intentionally NOT enabled: some functions return non-zero to
+# signal partial failures and the caller decides what to do.
 
 # Script version
-declare SCRIPT_NAME="$(basename "$0")"
-declare SCRIPT_VERSION="2.0.12"
-declare SCRIPT_DATE="2026-10-28"
+declare -r SCRIPT_NAME="$(basename "$0")"
+declare -r SCRIPT_VERSION="2.1.0"
+declare -r SCRIPT_DATE="2026-11-29"
 # History of changes:
-# 2.0.11 - 2026-10-28 - Hosts with only ASCS or SCS instances were not being stopped or started correctly. find_sap_instances function was adding a JAVA/ABAP system to sap_java/abap_systems_array when it was only an ASCS or SCS instance. 
-# 2.0.12 - 2026-10-28 - Added better message when no sap instances or databases are found. 
+# 2.0.11 - 2026-10-28 - Hosts with only ASCS or SCS instances were not being stopped or started correctly.
+# 2.0.12 - 2026-10-28 - Added better message when no sap instances or databases are found.
+# 2.1.0  - 2026-11-29 - Refactor: one helper per action instead of ~20 copied blocks (same commands, same order).
+#                       Fixes: multiple dialog instances of one SID not started (loop variable reuse),
+#                       Content Servers ignored by 'all' stop/start, Oracle listener not handled by
+#                       db_stop/db_start <DB>, wrong exit codes in instance_status/system_status/db_status,
+#                       'No SAP instances' never detected, SID case/validation, wrong instances in log messages.
+#                       New: --dry-run / TESTEXEC=1, lock against parallel runs, sapstartsrv auto-start,
+#                       HA cluster warning, log in /var/log with rotation, root check.
 
+# ---------------------------------------------------------------------------
+# Configuration (can be overridden with environment variables)
+# ---------------------------------------------------------------------------
+# Test mode: 1 = commands that change state are only printed, 0 = normal operation
+declare testexec="${TESTEXEC:-0}"
+declare -r SAPSERVICES_FILE="${SAPSERVICES_FILE:-/usr/sap/sapservices}"
+declare -r SAPHOSTCTRL="${SAPHOSTCTRL:-/usr/sap/hostctrl/exe/saphostctrl}"
+declare -r LOG_FILE="${SAP_INSTANCES_LOG:-/var/log/sap_instances.log}"
+declare -r LOG_MAX_BYTES="${SAP_INSTANCES_LOG_MAX_BYTES:-10485760}"   # 10 MB, one rotated copy (.1)
+declare -r LOCK_FILE="${SAP_INSTANCES_LOCK:-/var/lock/sap_instances.lock}"
+declare -r SAPCONTROL_TIMEOUT="${SAPCONTROL_TIMEOUT:-900}"            # StartWait/StopWait timeout (s)
+declare -r SAPCONTROL_DELAY="${SAPCONTROL_DELAY:-10}"                 # StartWait/StopWait delay (s)
+declare -r R3TRANS_RETRIES="${R3TRANS_RETRIES:-30}"
+declare -r R3TRANS_WAIT="${R3TRANS_WAIT:-20}"
+declare -r SAPSTARTSRV_WAIT="${SAPSTARTSRV_WAIT:-60}"                 # max wait for sapstartsrv (s)
+declare -r HA_ABORT="${HA_ABORT:-0}"                                  # 1 = abort if instance is HA-controlled
 
+# Some commands executed through 'su -' complain when TERM is not set (Ansible/Salt runs)
+export TERM="${TERM:-xterm-256color}"
 
-# Test mode: Set to 1 for test mode (no actual start/stop commands executed), 0 for normal operation
-declare testexec=0
+# ---------------------------------------------------------------------------
+# Global data
+# ---------------------------------------------------------------------------
+# One entry per instance found in sapservices, same index in every array, in file order
+declare -a I_SID=() I_PROF=() I_TYPE=() I_NR=() I_HOST=()
+declare -a DB_SYSTEMS=()
+declare DB_LIST_RAW=""
+declare -i sap_instances_found=0 sap_systems_found=0 db_systems_found=0
+declare -A DB_CONNECTIVITY_OK=()
 
-# Global arrays
-# - systems
-declare -a sap_systems_array
-declare -a sap_abap_systems_array
-declare -a sap_java_systems_array
-declare -a sap_hdb_systems_array
-declare -a sap_contentserver_systems_array
-declare -a db_systems_array
-# - instances
-declare -a sap_instances_array
-declare -a sap_ascs_instances_array
-declare -a sap_abap_instances_array
-declare -a sap_scs_instances_array
-declare -a sap_java_instances_array
-declare -a sap_hdb_instances_array
-declare -a sap_contentserver_instances_array
-declare -a sap_daa_instances_array
-declare -a sap_instances_all_array
-
-# Global variables
-declare sap_instances_found=0
-declare saprouter_instance_found=0
-declare db_systems_found=0
-declare sap_systems_found=0
-declare sap_abap_instances_found=0
-declare sap_hdb_instances_found=0
-declare sap_contentserver_instances_found=0
-declare sap_ascs_instances_found=0
-declare sap_scs_instances_found=0
-declare sap_instances_found=0
-declare sap_java_instances_found=0
-declare saprouter_instance_found=0
-declare SAPROUTER_INFO_FILE="/tmp/saprouter_info.txt"
-declare SAPROUTER_STOPPED_WITH_SCRIPT="/tmp/saprouter_stopped_with_script.txt"
-
-# Terminal Colors
-declare RED="\033[1;31m"
-declare YELLOW="\033[1;33m"
-declare GREEN="\033[1;32m"
-declare BOLD="\033[1m"
-declare RVS="\033[7m"
-declare RESET="\033[0m"
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+log()  { echo "$(date): $*"; }
+warn() { echo "$(date): ! Warning: $*"; }
+err()  { echo "$(date): ! Error: $*"; }
 
 function_script_version(){
     echo "${SCRIPT_NAME} version ${SCRIPT_VERSION} (${SCRIPT_DATE})"
 }
-function_find_sap_instances(){
-    if ! [ -f /usr/sap/sapservices ]; then
-        echo "$(date): ! Error: /usr/sap/sapservices file not found. Can not detect SAP instances."
-        return 1
-    else
-        while IFS= read -r line; do
-            # Use a regular expression to extract the required part
-            if [[ $line != \#* && $line =~ /usr/sap/([a-zA-Z0-9]{3})/SYS/profile/([a-zA-Z0-9]{3,5})_(D|DVEBMGS|ASCS|SCS|J|C|HDB)([0-9]{2})_([a-zA-Z0-9-]{1,13}) ]]; then
-                SID=${BASH_REMATCH[1]}
-                PROFSTRT=${BASH_REMATCH[2]}
-                INSTANCE_TYPE=${BASH_REMATCH[3]}
-                SN=${BASH_REMATCH[4]}
-                VHOSTNAME=${BASH_REMATCH[5]}
-                sap_instances_array+=("$SID")
-                sap_instances_array+=("$PROFSTRT")
-                sap_instances_array+=("$INSTANCE_TYPE")
-                sap_instances_array+=("$SN")
-                sap_instances_array+=("$VHOSTNAME")
-                if [[ ! " ${sap_systems_array[@]} " =~ " ${SID} " ]]; then
-                    sap_systems_array+=("$SID")
-                fi
-                if [[ "$INSTANCE_TYPE" == "J" ]]; then
-                    sap_java_instances_found=1
-                    if ! [[ " ${sap_java_systems_array[@]} " =~ " ${SID} " ]]; then
-                        sap_java_systems_array+=("$SID")
-                    fi
-                    sap_java_instances_array+=("$SID")
-                    sap_java_instances_array+=("$PROFSTRT")
-                    sap_java_instances_array+=("$INSTANCE_TYPE")
-                    sap_java_instances_array+=("$SN")
-                    sap_java_instances_array+=("$VHOSTNAME")
-                fi
-                if [[ "$INSTANCE_TYPE" == D* ]]; then
-                    sap_abap_instances_found=1
-                    if ! [[ " ${sap_abap_systems_array[@]} " =~ " ${SID} " ]]; then
-                        sap_abap_systems_array+=("$SID")
-                    fi
-                    sap_abap_instances_array+=("$SID")
-                    sap_abap_instances_array+=("$PROFSTRT")
-                    sap_abap_instances_array+=("$INSTANCE_TYPE")
-                    sap_abap_instances_array+=("$SN")
-                    sap_abap_instances_array+=("$VHOSTNAME")
-                fi
-                if [[ "$INSTANCE_TYPE" == "HDB" ]]; then
-                    sap_hdb_instances_found=1
-                    if ! [[ " ${sap_hdb_systems_array[@]} " =~ " ${SID} " ]]; then
-                        sap_hdb_systems_array+=("$SID")
-                    fi
-                    sap_hdb_instances_array+=("$SID")
-                    sap_hdb_instances_array+=("$PROFSTRT")
-                    sap_hdb_instances_array+=("$INSTANCE_TYPE")
-                    sap_hdb_instances_array+=("$SN")
-                    sap_hdb_instances_array+=("$VHOSTNAME")
-                fi
-                if [[ "$INSTANCE_TYPE" == "C" ]]; then
-                    sap_contentserver_instances_found=1
-                    if ! [[ " ${sap_contentserver_systems_array[@]} " =~ " ${SID} " ]]; then
-                        sap_contentserver_systems_array+=("$SID")
-                    fi
-                fi
-                if [[ "${INSTANCE_TYPE}" == "ASCS" ]]; then
-                    sap_ascs_instances_found=1
-                    if ! [[ " ${sap_abap_systems_array[@]} " =~ " ${SID} " ]]; then
-                        sap_abap_systems_array+=("$SID")
-                    fi
-                    sap_ascs_instances_array+=("$SID")
-                    sap_ascs_instances_array+=("$PROFSTRT")
-                    sap_ascs_instances_array+=("$INSTANCE_TYPE")
-                    sap_ascs_instances_array+=("$SN")
-                    sap_ascs_instances_array+=("$VHOSTNAME")
 
-                fi
-                if [[ "${INSTANCE_TYPE}" == "SCS" ]]; then
-                    sap_scs_instances_found=1
-                    if ! [[ " ${sap_java_systems_array[@]} " =~ " ${SID} " ]]; then
-                        sap_java_systems_array+=("$SID")
-                    fi
-                    sap_scs_instances_array+=("$SID")
-                    sap_scs_instances_array+=("$PROFSTRT")
-                    sap_scs_instances_array+=("$INSTANCE_TYPE")
-                    sap_scs_instances_array+=("$SN")
-                    sap_scs_instances_array+=("$VHOSTNAME")
-                fi
-                sap_systems_found=1
-            elif [[ $line != \#* && $line =~ /usr/sap/([a-zA-Z0-9]{3})/SYS/profile/([a-zA-Z0-9]{3,5})_(SMDA)([0-9]{2})_([a-zA-Z0-9-]{1,13}) ]]; then
-                SID=${BASH_REMATCH[1]}
-                PROFSTRT=${BASH_REMATCH[2]}
-                INSTANCE_TYPE=${BASH_REMATCH[3]}
-                SN=${BASH_REMATCH[4]}
-                VHOSTNAME=${BASH_REMATCH[5]}
-                sap_daa_instances_array+=("$SID")
-                sap_daa_instances_array+=("$PROFSTRT")
-                sap_daa_instances_array+=("$INSTANCE_TYPE")
-                sap_daa_instances_array+=("$SN")
-                sap_daa_instances_array+=("$VHOSTNAME")
-            fi
-            
-        done < "/usr/sap/sapservices"
-        sap_instances_all_array=( "${sap_instances_array[@]}" "${sap_daa_instances_array[@]}" )
-        sap_instances_found=1
-    fi
-    # Uncomment for debugging
-    # echo "==== Specifics ===="
-    # echo "sap_abap_systems_array: ${sap_abap_systems_array[@]}"
-    # echo "sap_abap_instances_array: ${sap_abap_instances_array[@]}"
-    # echo "sap_ascs_instances_array: ${sap_ascs_instances_array[@]}"
-    # echo "sap_java_systems_array: ${sap_java_systems_array[@]}"
-    # echo "sap_java_instances_array: ${sap_java_instances_array[@]}"
-    # echo "sap_scs_instances_array: ${sap_scs_instances_array[@]}"
-    # echo "sap_hdb_systems_array: ${sap_hdb_systems_array[@]}"
-    # echo "sap_hdb_instances_array: ${sap_hdb_instances_array[@]}"
-    # echo "sap_contentserver_systems_array: ${sap_contentserver_systems_array[@]}"
-    # echo "sap_contentserver_instances_array: ${sap_contentserver_instances_array[@]}"
-    # echo "sap_daa_instances_array: ${sap_daa_instances_array[@]}"
-    # echo "==== global ===="
-    # echo "sap_systems_array: ${sap_systems_array[@]}"
-    # echo "sap_instances_array: ${sap_instances_array[@]}"
-    # echo "sap_instances_all_array: ${sap_instances_all_array[@]}"
-    # echo ""
-    # echo ""
-    # echo ""
-    
+# Returns 0 if $1 is contained in the remaining arguments
+in_list(){
+    local needle="$1" item; shift
+    for item in "$@"; do [[ "$item" == "$needle" ]] && return 0; done
+    return 1
 }
-function_find_db_systems(){
-    if ! [ -x "/usr/sap/hostctrl/exe/saphostctrl" ]; then
-        echo "$(date): ! Error: /usr/sap/hostctrl/exe/saphostctrl not found or not executable. Can not detect database instances."
-        return 1
-    else
-        # capture full command output (stdout+stderr) without printing it
-        local raw_db_output
-        raw_db_output=$(/usr/sap/hostctrl/exe/saphostctrl -function ListDatabaseSystems 2>&1)
 
-        # keep the filtered lines used by the script, stored in db_list_output
-        local db_list_output
-        db_list_output=$(printf "%s" "$raw_db_output" | grep "Database name")
-        if [[ -z "$db_list_output" ]]; then
-            # echo "No database instances found."
-            return 1
-        else
-            while IFS= read -r line; do
-                db_sid=$(echo "$line" | awk -F', ' '{print $1}' | awk '{print $3}')
-                if [[ "$db_sid" != *@* ]]; then
-                    db_systems_array+=("$db_sid")
-                fi
-            done <<< "$db_list_output"
-            db_systems_found=1
-        fi
-    fi
+# Empty / all / None (Salt pillar) -> ALL, otherwise upper case SID
+normalize_target(){
+    local t="${1^^}"
+    [[ -z "$t" || "$t" == "ALL" || "$t" == "NONE" ]] && t="ALL"
+    echo "$t"
 }
+
+# Human readable instance label: SID --> PROF_TYPENR_HOST
+inst_label(){
+    local n=$1
+    echo "${I_SID[n]} --> ${I_PROF[n]}_${I_TYPE[n]}${I_NR[n]}_${I_HOST[n]}"
+}
+
 function_instance_type(){
     case $1 in
-    D)
-        echo "Dialog (D)"
-        ;;
-    DVEBMGS)
-        echo "Dialog Central (DVEBMGS)"
-        ;;
-    ASCS)
-        echo "ABAP Central Services (ASCS)"
-        ;;
-    SCS)
-        echo "JAVA Central Services (SCS)"
-        ;;
-    J)
-        echo "JAVA (J)"
-        ;;
-    C)
-        echo "Content Server"
-        ;;
-    SMDA)
-        echo "Solution Manager Diagnostics (SMDA)"
-        ;;
-    HDB)
-        echo "HANA Database (HDB)"
-        ;;
-    *)
-        echo "Unknown"
-        ;;
+        D)       echo "Dialog (D)" ;;
+        DVEBMGS) echo "Dialog Central (DVEBMGS)" ;;
+        ASCS)    echo "ABAP Central Services (ASCS)" ;;
+        SCS)     echo "JAVA Central Services (SCS)" ;;
+        J)       echo "JAVA (J)" ;;
+        C)       echo "Content Server" ;;
+        SMDA)    echo "Solution Manager Diagnostics (SMDA)" ;;
+        HDB)     echo "HANA Database (HDB)" ;;
+        *)       echo "Unknown" ;;
     esac
 }
-# DISPLAY HELP FUNCTION
+
+# Runs a command as <sid>adm that CHANGES state: printed, skipped in test mode
+run_sidadm(){
+    local user="${1,,}adm" cmd="$2"
+    log "Command: su - ${user} -c \"${cmd}\""
+    if (( testexec )); then
+        log "[TEST MODE] Not executed"
+        return 0
+    fi
+    su - "$user" -c "$cmd"
+}
+
+# Runs a read-only command as <sid>adm (also executed in test mode)
+query_sidadm(){
+    local user="${1,,}adm" cmd="$2"
+    su - "$user" -c "$cmd"
+}
+
+# Runs a saphostctrl command that CHANGES state: printed, skipped in test mode
+run_hostctrl(){
+    log "Command: ${SAPHOSTCTRL} $*"
+    if (( testexec )); then
+        log "[TEST MODE] Not executed"
+        return 0
+    fi
+    "$SAPHOSTCTRL" "$@"
+}
+
+# Unique SIDs (file order) having at least one instance of the given types
+systems_with_types(){
+    local n out=()
+    for (( n=0; n<${#I_SID[@]}; n++ )); do
+        if in_list "${I_TYPE[n]}" "$@" && ! in_list "${I_SID[n]}" "${out[@]}"; then
+            out+=("${I_SID[n]}")
+        fi
+    done
+    echo "${out[@]}"
+}
+
+# All SIDs (file order), with or without SMDA
+sap_sids(){ systems_with_types D DVEBMGS ASCS SCS J C HDB; }
+all_instance_sids(){ systems_with_types D DVEBMGS ASCS SCS J C HDB SMDA; }
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+function_find_sap_instances(){
+    if [[ ! -f "$SAPSERVICES_FILE" ]]; then
+        err "${SAPSERVICES_FILE} file not found. Can not detect SAP instances."
+        return 1
+    fi
+    local line
+    local re='/usr/sap/([A-Za-z0-9]{3})/SYS/profile/([A-Za-z0-9]{3,5})_(DVEBMGS|ASCS|SCS|SMDA|HDB|D|J|C)([0-9]{2})_([A-Za-z0-9-]+)'
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        if [[ "$line" =~ $re ]]; then
+            I_SID+=("${BASH_REMATCH[1]}")
+            I_PROF+=("${BASH_REMATCH[2]}")
+            I_TYPE+=("${BASH_REMATCH[3]}")
+            I_NR+=("${BASH_REMATCH[4]}")
+            I_HOST+=("${BASH_REMATCH[5]}")
+            sap_instances_found=1
+            [[ "${BASH_REMATCH[3]}" != "SMDA" ]] && sap_systems_found=1
+        fi
+    done < "$SAPSERVICES_FILE"
+    (( sap_instances_found )) || return 1
+}
+
+function_find_db_systems(){
+    if [[ ! -x "$SAPHOSTCTRL" ]]; then
+        err "${SAPHOSTCTRL} not found or not executable. Can not detect database instances."
+        return 1
+    fi
+    # Cached: every later DB lookup uses this output instead of calling saphostctrl again
+    DB_LIST_RAW=$("$SAPHOSTCTRL" -function ListDatabaseSystems 2>&1 | grep "Database name")
+    [[ -z "$DB_LIST_RAW" ]] && return 1
+    local line db_sid
+    while IFS= read -r line; do
+        db_sid=$(awk -F', ' '{print $1}' <<<"$line" | awk '{print $3}')
+        if [[ -n "$db_sid" && "$db_sid" != *@* ]] && ! in_list "$db_sid" "${DB_SYSTEMS[@]}"; then
+            DB_SYSTEMS+=("$db_sid")
+        fi
+    done <<< "$DB_LIST_RAW"
+    (( ${#DB_SYSTEMS[@]} )) && db_systems_found=1
+    (( db_systems_found )) || return 1
+}
+
+function_load_config(){
+    local sap_rc=0 db_rc=0
+    function_find_sap_instances || sap_rc=1
+    function_find_db_systems || db_rc=1
+    if (( sap_rc && db_rc )); then
+        err "No SAP instances (${SAPSERVICES_FILE}) or database systems (saphostctrl) found on this host."
+        exit 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Help
+# ---------------------------------------------------------------------------
 function_display_help(){
 cat <<EOF
 Usage:
-  ${0} <command> [<options>]
+  ${0} [--dry-run] <command> [<options>]
+
+  --dry-run    Test mode: commands that change state are only printed (same as TESTEXEC=1)
 
 SAP instance commands:
   instance_list [<SID>|all|<empty>]
     Lists all SAP instances found on the host
-  instance_status [detail|<SID>|<empty>]
-    Shows the status of SAP instances found on the host for the given SID or all instances if no SID is provided
-  instance_version [<SID>|<empty>]
-    Shows the version of SAP instances found on the host for the given SID or all instances if no SID is provided
+  instance_status [detail|<SID>|all|<empty>]
+    Shows the status of SAP instances for the given SID or all instances. 'detail' = instance_status_det all
+  instance_status_det [<SID>|all|<empty>]
+    Shows the detailed process list of SAP instances
+  instance_version [<SID>|all|<empty>]
+    Shows the version of SAP instances found on the host for the given SID or all instances
+  system_status [<SID>|all|<empty>]
+    Shows the status of the SAP systems (all instances of each SID)
   system_stop <SID|all>
-    Stops SAP systems found on the host without the database. In case of HANA databases, the database will be stopped as part of the instance stop. If JAVA instances are found, they will be stopped first followed by ABAP instances. IF ASCS/SCS instances are found, they will be stopped last. If HDB instances are found, they will be stopped lasts.
+    Stops SAP systems found on the host without the database. HANA instances found in sapservices are
+    stopped as part of the system stop. Order: JAVA (J, SCS), ABAP (D, DVEBMGS, ASCS), Content Server, HDB.
   system_start <SID|all>
-    Starts SAP systems found on the host without the database. In case of HANA databases, the database will be started as part of the instance start.
+    Starts SAP systems found on the host without the database. Order: HDB, ABAP (ASCS, DVEBMGS, D after a
+    successful R3trans -d), JAVA (SCS, J), Content Server.
   system_restart <SID|all>
-    Restarts SAP systems found on the host without the database. In case of HANA databases, the database will be restarted as part of the instance restart.
-  
+    Restarts SAP systems found on the host without the database.
+
 Database commands:
   db_list
     Lists all database systems found on the host.
-  db_status <DBNAME|all|<empty>}
+  db_status [<DBNAME>|all|<empty>]
     Shows the status of database instances found on the host
-  db_stop <DBNAME>
-    Stops non-HANA database instances found on the host
-  db_start <DBNAME>
-    Starts non-HANA database instances found on the host
-  db_restart <DBNAME>
-    Restarts non-HANA database instances found on the host
+  db_stop <DBNAME|all>
+    Stops database instances (with 'all', HANA databases are skipped: they are stopped as instances)
+  db_start <DBNAME|all>
+    Starts database instances (with 'all', HANA databases are skipped: they are started as instances)
+  db_restart <DBNAME|all>
+    Restarts database instances
   db_type <DBNAME>
-    Shows the type of database instances found on the host
+    Shows the type of a database
+
+Combined commands:
   all_stop [<SID>|all|<empty>]
-    Stops all instances -including HANA instances- and non-HANA databases found on the host or only the instances associated with the given SID if provided
+    Stops all instances -including HANA instances- and non-HANA databases found on the host, or only the
+    instances and the database with the given SID
   all_start [<SID>|all|<empty>]
-    Starts all instances -including HANA instances- and non-HANA databases found on the host or only the instances associated with the given SID if provided
+    Starts all instances -including HANA instances- and non-HANA databases found on the host, or only the
+    instances and the database with the given SID
   all_restart [<SID>|all|<empty>]
-    Restarts all instances -including HANA intances- and non-HANA databases on the host or only the instances associated with the given SID if provided
-  
+    Restarts all instances -including HANA instances- and non-HANA databases found on the host
+  all_status [<SID>|all|<empty>]
+    Shows system and database status
+
 Other commands:
-  version
-    Shows the version of this script
-  help
-    Shows this help message
+  version    Shows the version of this script
+  help       Shows this help message
+
+Environment variables: TESTEXEC, SAP_INSTANCES_LOG, SAP_INSTANCES_LOCK, SAPCONTROL_TIMEOUT, SAPCONTROL_DELAY,
+  R3TRANS_RETRIES, R3TRANS_WAIT, SAPSTARTSRV_WAIT, HA_ABORT (1 = abort when an instance is HA-controlled)
 
 Examples:
     ${0} instance_list
-    ${0} instance_status
     ${0} instance_status <SID>
-    ${0} system_stop <SID>
-    ${0} system_start <SID>
+    ${0} --dry-run system_stop all
     ${0} system_restart <SID>
-    ${0} db_list
     ${0} db_status
-    ${0} db_status <DBNAME>
     ${0} db_stop <DBNAME>
-    ${0} db_start <DBNAME>
-    ${0} db_restart <DBNAME>
- 
+    ${0} all_stop all
 EOF
 }
-# DATABASE FUNCTIONS
-function_db_list(){
-    if [ "$db_systems_found" -eq 0 ]; then
-        # echo "$(date): No database instances found."
+
+# ---------------------------------------------------------------------------
+# SAP instance building blocks
+# ---------------------------------------------------------------------------
+# GetProcessList exit code of instance n (read-only)
+instance_rc(){
+    local n=$1
+    query_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function GetProcessList" >/dev/null 2>&1
+}
+
+# Starts sapstartsrv if it does not answer (e.g. after an OS reboot)
+ensure_sapstartsrv(){
+    local n=$1 rc
+    instance_rc "$n"; rc=$?
+    (( rc != 1 )) && return 0
+    warn "sapstartsrv of $(inst_label "$n") is not reachable. Starting it..."
+    if ! run_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function StartService ${I_SID[n]}"; then
+        err "Unable to start sapstartsrv for $(inst_label "$n")"
         return 1
-    else
-        for db_sid in "${db_systems_array[@]}"; do
-            echo "$db_sid : $(db_type_friendly_name $(function_db_type $db_sid))" 
-        done
     fi
-}
-function_db_type(){
-    if [ "$db_systems_found" -eq 0 ]; then
-        echo "$(date): No database instances found."
-        return 1
-    else
-        local db_name="${1^^}"
-        if [[ -z "$db_name" || ${#db_name} -ne 3 && ! "$db_name" == *"@"* ]]; then
-            echo "$(date): ! Error: Database name not supplied or not having exactly 3 characters"
-            return 1
-        else
-            local dboutput=$(/usr/sap/hostctrl/exe/saphostctrl -function ListDatabaseSystems|grep "Database name: ${db_name}")
-            if [[ -z "$dboutput" ]]; then
-                echo "$(date): ! Error: Unable to find database '$db_name' in saphostctrl output"
-                # echo "Available databases are: ${db_instances_array[@]}"
-                return 1
-            else
-                # dbinstance=$(echo "$dboutput" | grep -i instance | awk -F', *' '{print $1}' | awk -F': *' '{print $2}')
-                echo $dboutput |head -1| awk -F'Type: ' '{ split($2, a, ","); print a[1] }'
-                # dbname=$(echo "$dboutput" | grep -i "database name" | awk -F', *' '{print $1}' | awk -F': *' '{print $2}')
-            fi
-        fi
-    fi
-
-}
-db_type_friendly_name(){
-    case $1 in
-    hdb)
-        echo "SAP HANA"
-        ;;
-    ora)
-        echo "Oracle"
-        ;;
-    db2)
-        echo "IBM DB2"
-        ;;
-    syb)
-        echo "SAP ASE (Sybase)"
-        ;;
-    ada|sap)
-        echo "SAP MaxDB"
-        ;;
-    *)
-        echo "Unknown"
-        ;;
-    esac
-}
-# Does not work well with HANA databases
-function_db_status(){ 
-    if [ "$db_systems_found" -eq 0 ]; then
-        echo "$(date): No database instances found."
-    else
-        local db_name="${1^^}"
-        if [[ -z "$db_name" || "$db_name" = "ALL" || "$db_name" = "NONE" ]]; then
-            for i in "${db_systems_array[@]}"; do
-                function_db_status $i
-            done
-        elif [[ ${#db_name} -ne 3 && ! "$db_name" == *"@"* ]]; then
-                echo "$(date): ! Error: Database name not having exactly 3 characters"
-                return 1
-        else
-            local db_type
-            echo "=== Checking status for database: $db_name"
-            if ! db_type=$(function_db_type $db_name); then
-                echo "$(date): ! Error: Unable to determine database type for $db_name"
-                return 1
-            else
-                echo "$(date): Command: /usr/sap/hostctrl/exe/saphostctrl -function GetDatabaseStatus -dbname $db_name -dbtype $db_type"
-                result_all=$(/usr/sap/hostctrl/exe/saphostctrl -function GetDatabaseStatus -dbname $db_name -dbtype $db_type )
-                result_short=$(echo "$result_all" |head -1|awk '{ print $3 }')
-                if [ ! $? -eq 0 ]; then
-                    echo "$(date): ! Error executing command"
-                    return 1
-                else
-                    echo "$(date): Database Type: $(db_type_friendly_name "$db_type")"
-                    echo "$result_all - $db_name"
-                fi
-            fi
-        fi
-    fi
-}
-function_db_stop(){
-    local db_stop_exit_status=0
-    local db_name="${1^^}"
-    local db_type
-    if [ "$db_systems_found" -eq 0 ]; then
-        echo "$(date): No database instances found to stop."
-    else
-        if [[ "$db_name" = "ALL" ]]; then   
-            local db_status
-            for sid in "${db_systems_array[@]}"; do
-                if ! db_status=$(function_db_status $sid); then
-                    echo "$(date): No database associated with instance $sid or it is a HANA database which will be stopped as an instance. Skipping"
-                else
-                    if ! db_type=$(function_db_type "$sid"); then
-                        echo "$(date): ! Error: Unable to determine database type for $sid"
-                        db_stop_exit_status=1
-                    else
-                        echo "$(date): === Stopping database associated with instance $sid..."
-                        echo "$(date): Command: /usr/sap/hostctrl/exe/saphostctrl -function StopDatabase -dbname $sid -dbtype $db_type"
-                        if [[ $testexec -eq 0 ]]; then
-                            /usr/sap/hostctrl/exe/saphostctrl -function StopDatabase -dbname $sid -dbtype $db_type
-                        else
-                            echo "$(date): [TEST MODE] /usr/sap/hostctrl/exe/saphostctrl -function StopDatabase -dbname $sid -dbtype $db_type"
-                        fi
-                        if [ $? -eq 0 ]; then
-                            echo "$(date): === Database associated with instance $sid stopped successfully." 
-                        else
-                            echo "$(date): ! Error: Failed to stop database associated with instance $sid. Trying with force option..."
-                            echo "$(date): Command: /usr/sap/hostctrl/exe/saphostctrl -function StopDatabase -dbname $sid -dbtype $db_type -force"
-                            if [[ $testexec -eq 0 ]]; then
-                                /usr/sap/hostctrl/exe/saphostctrl -function StopDatabase -dbname $sid -dbtype $db_type -force
-                            else
-                                echo "$(date): [TEST MODE] /usr/sap/hostctrl/exe/saphostctrl -function StopDatabase -dbname $sid -dbtype $db_type -force"
-                            fi
-                            if [ $? -eq 0 ]; then
-                                echo "$(date): === Database associated with instance $sid stopped successfully with force option."
-                            else
-                                echo "$(date): ! Error: Failed to stop database associated with instance $sid even with force option."
-                                db_stop_exit_status=1
-                            fi
-                        fi
-                        # Listeners are only relevant for Oracle databases and do not stop with saphostctrl command.
-                        if [[ "$db_type" == "ora" ]]; then
-                            if [[ $testexec -eq 0 ]]; then
-                                echo "$(date): === Stopping Oracle listener for database associated with instance $sid..."
-                                function_oracle_listener $sid stop
-                            else
-                                echo "$(date): [TEST MODE] === Stopping Oracle listener for database associated with instance $sid..."
-                            fi
-                        fi
-                    fi
-                fi
-            done
-        else
-            if ! db_type=$(function_db_type "$db_name"); then
-                echo "$(date): ! Error: Unable to determine database type for $db_name"
-                db_stop_exit_status=1
-            else
-                echo "$(date): === Stopping database $db_name of type $db_type..."
-                echo "$(date): Command: /usr/sap/hostctrl/exe/saphostctrl -function StopDatabase -dbname $db_name -dbtype $db_type"
-                if [[ $testexec -eq 0 ]]; then
-                    /usr/sap/hostctrl/exe/saphostctrl -function StopDatabase -dbname $db_name -dbtype $db_type
-                else
-                    echo "$(date): [TEST MODE] /usr/sap/hostctrl/exe/saphostctrl -function StopDatabase -dbname $db_name -dbtype $db_type"
-                fi
-                if [ $? -eq 0 ]; then
-                    echo "$(date): === Database $db_name stopped successfully."
-                else
-                    echo "$(date): === Failed to stop database $db_name. Trying with force option..."
-                    echo "$(date): Command: /usr/sap/hostctrl/exe/saphostctrl -function StopDatabase -dbname $db_name -dbtype $db_type -force"
-                    if [[ $testexec -eq 0 ]]; then
-                        /usr/sap/hostctrl/exe/saphostctrl -function StopDatabase -dbname $db_name -dbtype $db_type -force
-                    else
-                        echo "$(date): [TEST MODE] /usr/sap/hostctrl/exe/saphostctrl -function StopDatabase -dbname $db_name -dbtype $db_type -force"
-                    fi
-                    if [ $? -eq 0 ]; then
-                        echo "$(date): === Database $db_name stopped successfully with force option."
-                    else
-                        echo "$(date): ! Error: Failed to stop database $db_name even with force option."
-                        db_stop_exit_status=1
-                    fi
-                fi
-                # Listeners are only relevant for Oracle databases and do not stop with saphostctrl command.
-                if [[ "$db_type" == "ora" ]]; then
-                    if [[ $testexec -eq 0 ]]; then
-                        echo "$(date): === Stopping Oracle listener for database associated with instance $sid..."
-                        function_oracle_listener $sid stop
-                    else
-                        echo "$(date): [TEST MODE] === Stopping Oracle listener for database associated with instance $sid..."
-                    fi
-                fi
-            fi
-        fi
-    fi
-    return $db_stop_exit_status
-}
-function_db_start(){
-    local db_start_exit_status=0
-    local db_name="${1^^}"
-    local db_type
-    if [ "$db_systems_found" -eq 0 ]; then
-        echo "$(date): No database instances found to start."
-    else
-        if [[ "$db_name" = "ALL" ]]; then      
-            local db_status
-            for sid in "${db_systems_array[@]}"; do
-                if ! db_status=$(function_db_status $sid); then
-                    echo "$(date): No database associated with instance $sid or it is a HANA database which will be started as an instance. Skipping"
-                else
-                    if ! db_type=$(function_db_type "$sid"); then
-                        echo "$(date): ! Error: Unable to determine database type for $sid"
-                        db_start_exit_status=1
-                    else
-                        echo "$(date): === Starting database associated with instance $sid..."
-                        echo "$(date): Command: /usr/sap/hostctrl/exe/saphostctrl -function StartDatabase -dbname $sid -dbtype $db_type"
-                        if [[ $testexec -eq 0 ]]; then
-                            /usr/sap/hostctrl/exe/saphostctrl -function StartDatabase -dbname $sid -dbtype $db_type 
-                        else
-                            echo "$(date): [TEST MODE] /usr/sap/hostctrl/exe/saphostctrl -function StartDatabase -dbname $sid -dbtype $db_type"
-                        fi  
-                        if [ $? -eq 0 ]; then
-                            echo "$(date): === Database associated with instance $sid started successfully." 
-                        else
-                            echo "$(date): ! Warning: Failed to start database associated with instance $sid. Trying with force option..."
-                            echo "$(date): Command: /usr/sap/hostctrl/exe/saphostctrl -function StartDatabase -dbname $sid -dbtype $db_type -force"
-                            if [[ $testexec -eq 0 ]]; then
-                                /usr/sap/hostctrl/exe/saphostctrl -function StartDatabase -dbname $sid -dbtype $db_type -force
-                            else
-                                echo "$(date): [TEST MODE] /usr/sap/hostctrl/exe/saphostctrl -function StartDatabase -dbname $sid -dbtype $db_type -force"
-                            fi
-                            if [ $? -eq 0 ]; then
-                                echo "$(date): === Database associated with instance $sid started successfully with force option."
-                            else
-                                echo "$(date): ! Error: Failed to start database associated with instance $sid even with force option."
-                                db_start_exit_status=1
-                            fi
-                        fi
-                        # Listeners are only relevant for Oracle databases and do not start with saphostctrl command.
-                        if [[ "$db_type" == "ora" ]]; then
-                            if [[ $testexec -eq 0 ]]; then
-                                echo "$(date): === Starting Oracle listener for database associated with instance $sid..."
-                                function_oracle_listener $sid start
-                            else
-                                echo "$(date): [TEST MODE] === Starting Oracle listener for database associated with instance $sid..."
-                            fi
-                        fi
-                    fi
-                fi
-            done
-        else
-            if ! db_type=$(function_db_type "$db_name"); then
-                echo "$(date): ! Error: Unable to determine database type for $db_name"
-                db_start_exit_status=1
-            else
-                echo "$(date): === Starting database $db_name of type $db_type..."
-                echo "$(date): Command: /usr/sap/hostctrl/exe/saphostctrl -function StartDatabase -dbname $db_name -dbtype $db_type"
-                if [[ $testexec -eq 0 ]]; then
-                    /usr/sap/hostctrl/exe/saphostctrl -function StartDatabase -dbname $db_name -dbtype $db_type
-                else
-                    echo "$(date): [TEST MODE] /usr/sap/hostctrl/exe/saphostctrl -function StartDatabase -dbname $db_name -dbtype $db_type"
-                fi
-                if [ $? -eq 0 ]; then
-                    echo "$(date): === Database $db_name started successfully."
-                else
-                    echo "$(date): ! Warning: Failed to start database $db_name. Trying with force option..."
-                    echo "$(date): Command: /usr/sap/hostctrl/exe/saphostctrl -function StartDatabase -dbname $db_name -dbtype $db_type -force"
-                    if [[ $testexec -eq 0 ]]; then
-                        /usr/sap/hostctrl/exe/saphostctrl -function StartDatabase -dbname $db_name -dbtype $db_type -force
-                    else
-                        echo "$(date): [TEST MODE] /usr/sap/hostctrl/exe/saphostctrl -function StartDatabase -dbname $db_name -dbtype $db_type -force"
-                    fi                   
-                    if [ $? -eq 0 ]; then
-                        echo "$(date): === Database $db_name started successfully with force option."
-                    else
-                        echo "$(date): ! Error: Failed to start database $db_name even with force option."
-                        db_start_exit_status=1
-                    fi
-                fi
-                # Listeners are only relevant for Oracle databases and do not start with saphostctrl command.
-                if [[ "$db_type" == "ora" ]]; then
-                    if [[ $testexec -eq 0 ]]; then
-                        echo "$(date): === Starting Oracle listener for database associated with instance $sid..."
-                        function_oracle_listener $sid start
-                    else
-                        echo "$(date): [TEST MODE] === Starting Oracle listener for database associated with instance $sid..."
-                    fi
-                fi
-            fi
-        fi
-    fi
-    return $db_start_exit_status
-}
-function_db_restart(){
-    if [ "$db_systems_found" -eq 0 ]; then
-        echo "$(date): No database instances found to start."
-    else
-        local db_name="${1^^}"
-        if ! function_db_stop $db_name; then
-            return 1
-        elif ! function_db_start $db_name; then
-            return 1
-        fi
-    fi
-}
-# SAP INSTANCE FUNCTIONS
-function_instance_list(){
-    local sap_instances_all_array=( "${sap_instances_array[@]}" "${sap_daa_instances_array[@]}" )
-    if ! [ "$sap_instances_found" -eq 1 ]; then
-        echo "$(date): No SAP instances found."
-    else
-        local length=${#sap_instances_all_array[@]}
-        for (( i=0; i<(${length}); i+=5 ));
-        do 
-            function_list_in(){
-                echo "$(date): ${sap_instances_all_array[$i]} --> ${sap_instances_all_array[$i+1]}_${sap_instances_all_array[$i+2]}${sap_instances_all_array[$i+3]}_${sap_instances_all_array[$i+4]}"
-            }
-            if [[ -z "$1" || "$1" = "all" || "$1" = "None" ]]; then
-                function_list_in
-            else
-                if [ "$1" = "${sap_instances_all_array[$i]}" ]; then
-                    function_list_in
-                fi
-            fi
-        done
-    fi
-}
-function_instance_status(){
-    local instance_status_exit_status=0
-    if ! [ "$sap_instances_found" -eq 1 ]; then
-        echo "$(date): No SAP instances found."
-        return $instance_status_exit_status
-    fi
-
-    local sap_instances_all_array_length=${#sap_instances_all_array[@]}
-
-    # use local loop index to avoid clobbering caller's variables
-    local idx
-    local result
-
-    # If no argument or "all"/"None", show status for all instances
-    if [[ -z "$1" || "$1" = "all" || "$1" = "None" ]]; then
-        for (( idx=0; idx<sap_instances_all_array_length; idx+=5 )); do 
-            local sid_lower=${sap_instances_all_array[$idx],,}
-            echo -e "$(date): Command: su - ${sid_lower}"adm" -c \"sapcontrol -nr ${sap_instances_all_array[$idx+3]} -function GetProcessList\""
-            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sap_instances_all_array[$idx+3]} -function GetProcessList" >> /dev/null
-            result="$?"
-            # Check the result and output accordingly
-            if [[ "$result" = "4"  ]]; then
-                echo -e "STOPPED - ${sap_instances_all_array[$idx]} --> ${sap_instances_all_array[$idx+1]}_${sap_instances_all_array[$idx+2]}${sap_instances_all_array[$idx+3]}_${sap_instances_all_array[$idx+4]}" 
-                overall_exit_status=1
-            elif [[ "$result" = "2" || "$result" = "0"  ]]; then
-                echo -e "PARTIALLY RUNNING - ${sap_instances_all_array[$idx]} --> ${sap_instances_all_array[$idx+1]}_${sap_instances_all_array[$idx+2]}${sap_instances_all_array[$idx+3]}_${sap_instances_all_array[$idx+4]}" 
-                overall_exit_status=1
-            elif  [[ "$result" = "3" ]]; then 
-                echo -e "RUNNING - ${sap_instances_all_array[$idx]} --> ${sap_instances_all_array[$idx+1]}_${sap_instances_all_array[$idx+2]}${sap_instances_all_array[$idx+3]}_${sap_instances_all_array[$idx+4]}"  
-            fi
-        done
-    # Otherwise, show status for the specific SID
-    elif [[ ${#1} -ne 3 ]]; then
-        echo "$(date): ! Error: Instance SID '$1' does not have exactly 3 characters"
-        return 1
-    else
-        local instance_found=0
-        # echo "Entering this loops for sid: $1"
-        for (( idx=0; idx<sap_instances_all_array_length; idx+=5 )); do
-            # echo "in the for loop checking instance: ${sap_instances_all_array[$idx]} for sid $1"
-            if [ "$1" = "${sap_instances_all_array[$idx]}" ]; then
-                # echo "Inside if loop for instance: ${sap_instances_all_array[$idx]} for sid $1"
-                instance_found=1
-                local sid_lower=${sap_instances_all_array[$idx],,}
-                echo -e "$(date): Command: su - ${sid_lower}"adm" -c \"sapcontrol -nr ${sap_instances_all_array[$idx+3]} -function GetProcessList\""
-                su - ${sid_lower}"adm" -c "sapcontrol -nr ${sap_instances_all_array[$idx+3]} -function GetProcessList" >> /dev/null
-                result="$?"
-                # Check the result and output accordingly
-                if [[ "$result" = "4"  ]]; then
-                    echo -e "STOPPED - ${sap_instances_all_array[$idx]} --> ${sap_instances_all_array[$idx+1]}_${sap_instances_all_array[$idx+2]}${sap_instances_all_array[$idx+3]}_${sap_instances_all_array[$idx+4]}" 
-                    instance_status_exit_status=1
-                elif [[ "$result" = "2" || "$result" = "0"  ]]; then
-                    echo -e "PARTIALLY RUNNING - ${sap_instances_all_array[$idx]} --> ${sap_instances_all_array[$idx+1]}_${sap_instances_all_array[$idx+2]}${sap_instances_all_array[$idx+3]}_${sap_instances_all_array[$idx+4]}" 
-                    instance_status_exit_status=1
-                elif  [[ "$result" = "3" ]]; then 
-                    echo -e "RUNNING - ${sap_instances_all_array[$idx]} --> ${sap_instances_all_array[$idx+1]}_${sap_instances_all_array[$idx+2]}${sap_instances_all_array[$idx+3]}_${sap_instances_all_array[$idx+4]}"  
-                fi
-            fi
-        done
-        if [ "$instance_found" = "0" ]; then
-            echo "$(date): ! Error: Instance SID '$1' not found"
-            return 1
-        fi
-    fi
-    return $instance_status_exit_status
-}
-function_instance_status_det(){
-    local overall_exit_status=0
-    local length=${#sap_instances_all_array[@]}
-    # echo "Array length: $length"
-    for (( i=0; i<(${length}); i+=5 ));
-    do 
-        if [[ -z "$1" || "$1" = "all" || "$1" = "None" ]]; then
-            local sid_lower=${sap_instances_all_array[$i],,}
-            echo -e "${sap_instances_all_array[$i]} --> ${sap_instances_all_array[$i+1]}_${sap_instances_all_array[$i+2]}${sap_instances_all_array[$i+3]}_${sap_instances_all_array[$i+4]}"
-            case ${sap_instances_all_array[$i+2]} in
-            D)
-                echo "Instance Type: ${sap_instances_all_array[$i+2]} - Dialog Instance"
-                ;;
-            DVEBMGS)
-                echo "Instance Type: ${sap_instances_all_array[$i+2]} - Central Instance"
-                ;;
-            ASCS)
-                echo "Instance Type: ${sap_instances_all_array[$i+2]} - ABAP Central Services Instance"
-                ;;
-            SCS)
-                echo "Instance Type: ${sap_instances_all_array[$i+2]} - JAVA Central Services Instance"
-                ;;
-            J)
-                echo "Instance Type: ${sap_instances_all_array[$i+2]} - JAVA Instance"
-                ;;
-            C)
-                echo "Instance Type: ${sap_instances_all_array[$i+2]} - Content Server"
-                ;;
-            SMDA)
-                echo "Instance Type: ${sap_instances_all_array[$i+2]} - Solution Manager Diagnostics Instance"
-                ;;
-            HDB)
-                echo "Instance Type: ${sap_instances_all_array[$i+2]} - HANA Platform Instance"
-                ;;
-            esac
-            # echo "Instance: ${sap_instances_array[$i+2]}${sap_instances_array[$i+3]}"
-            # echo "Hostname: ${sap_instances_all_array[$i+4]}"
-            # echo "SAP Instance: ${sap_instances_all_array[$i]}_${sap_instances_all_array[$i+1]}${sap_instances_all_array[$i+2]}_${sap_instances_all_array[$i+3]}"
-            echo -e "$(date): Command: su - ${sid_lower}"adm" -c \"sapcontrol -nr ${sap_instances_all_array[$i+3]} -function GetProcessList\""
-            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sap_instances_all_array[$i+3]} -function GetProcessList"
-            if ! [ $? -eq 3 ]; then
-                overall_exit_status=1
-            fi
-        else
-            if [ "$1" = "${sap_instances_all_array[$i]}" ]; then
-                local sid_lower=${sap_instances_all_array[$i],,}
-                echo -e "$(date): Command: su - ${sid_lower}"adm" -c \"sapcontrol -nr ${sap_instances_all_array[$i+3]} -function GetProcessList\""
-                su - ${sid_lower}"adm" -c "sapcontrol -nr ${sap_instances_all_array[$i+3]} -function GetProcessList" >> /dev/null
-                echo -e "${sap_instances_all_array[$i]} --> ${sap_instances_all_array[$i+1]}_${sap_instances_all_array[$i+2]}${sap_instances_all_array[$i+3]}_${sap_instances_all_array[$i+4]}"
-                case ${sap_instances_all_array[$i+2]} in
-                D)
-                    echo "Instance Type: ${sap_instances_all_array[$i+2]} - Dialog Instance"
-                    ;;
-                DVEBMGS)
-                    echo "Instance Type: ${sap_instances_all_array[$i+2]} - Central Instance"
-                    ;;
-                ASCS)
-                    echo "Instance Type: ${sap_instances_all_array[$i+2]} - ABAP Central Services Instance"
-                    ;;
-                SCS)
-                    echo "Instance Type: ${sap_instances_all_array[$i+2]} - JAVA Central Services Instance"
-                    ;;
-                J)
-                    echo "Instance Type: ${sap_instances_all_array[$i+2]} - JAVA Instance"
-                    ;;
-                SMDA)
-                    echo "Instance Type: ${sap_instances_all_array[$i+2]} - Solution Manager Diagnostics Instance"
-                    ;;
-                HDB)
-                    echo "Instance Type: ${sap_instances_all_array[$i+2]} - HANA Platform Instance"
-                    ;;
-                esac
-                # echo "Instance: ${sap_instances_array[$i+2]}${sap_instances_array[$i+3]}"
-                # echo "Hostname: ${sap_instances_all_array[$i+4]}"
-                # echo "SAP Instance: ${sap_instances_all_array[$i]}_${sap_instances_all_array[$i+1]}${sap_instances_all_array[$i+2]}_${sap_instances_all_array[$i+3]}"
-                echo -e "$(date): Command: su - ${sid_lower}"adm" -c \"sapcontrol -nr ${sap_instances_all_array[$i+3]} -function GetProcessList\""
-                su - ${sid_lower}"adm" -c "sapcontrol -nr ${sap_instances_all_array[$i+3]} -function GetProcessList"
-                if ! [ $? -eq 3 ]; then
-                    overall_exit_status=1
-                fi
-                echo ""=====================================================""          
-            fi
+    (( testexec )) && return 0
+    local waited=0
+    while (( waited < SAPSTARTSRV_WAIT )); do
+        sleep 5; (( waited += 5 ))
+        instance_rc "$n"; rc=$?
+        if (( rc != 1 )); then
+            log "sapstartsrv of $(inst_label "$n") is now available."
+            return 0
         fi
     done
-    return $overall_exit_status
+    err "sapstartsrv of $(inst_label "$n") not available after ${SAPSTARTSRV_WAIT}s"
+    return 1
 }
-function_instance_version(){
-    if ! [ "$sap_instances_found" -eq 1 ]; then
-        echo "$(date): No SAP instances found."
-    else
-        local length=${#sap_instances_all_array[@]}
-        local instance_found=0
-        for (( i=0; i<(${length}); i+=5 ));
-        do 
-            if [[ -z "$1" || "$1" = "all" || "$1" = "None" ]]; then
-                instance_found=1
-                echo -e "${sap_instances_all_array[$i]} --> ${sap_instances_all_array[$i+1]}_${sap_instances_all_array[$i+2]}${sap_instances_all_array[$i+3]}_${sap_instances_all_array[$i+4]}"
-                local sid_lower=${sap_instances_all_array[$i],,}
-                echo -e "$(date): Command: su - ${sid_lower}"adm" -c \"sapcontrol -nr ${sap_instances_all_array[$i+3]} -function GetVersionInfo\""
-                su - ${sid_lower}"adm" -c "sapcontrol -nr ${sap_instances_all_array[$i+3]} -function GetVersionInfo"           
-                echo "=================================="
-            else
-                if [ "$1" = "${sap_instances_all_array[$i]}" ]; then
-                    echo -e "${sap_instances_all_array[$i]} --> ${sap_instances_all_array[$i+1]}_${sap_instances_all_array[$i+2]}${sap_instances_all_array[$i+3]}_${sap_instances_all_array[$i+4]}"
-                    local sid_lower=${sap_instances_all_array[$i],,}
-                    instance_found=1
-                    echo -e "$(date): Command: su - ${sid_lower}"adm" -c \"sapcontrol -nr ${sap_instances_all_array[$i+3]} -function GetVersionInfo\""
-                    su - ${sid_lower}"adm" -c "sapcontrol -nr ${sap_instances_all_array[$i+3]} -function GetVersionInfo"          
-                    echo "=================================="
-                fi
-            fi
-        done
-        if [ "$instance_found" = "0" ]; then
-            echo "$(date): Instance $1 not found"
+
+# Warns (or aborts with HA_ABORT=1) if the instance is controlled by a cluster
+check_ha(){
+    local n=$1 out
+    [[ "${I_TYPE[n]}" == "HDB" ]] && return 0
+    out=$(query_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function HAGetFailoverConfig" 2>/dev/null)
+    if grep -qiE 'HAActive:[[:space:]]*TRUE' <<<"$out"; then
+        if (( HA_ABORT )); then
+            err "$(inst_label "$n") is controlled by an HA cluster (HAActive=TRUE). Aborting (HA_ABORT=1)."
+            return 1
         fi
+        warn "$(inst_label "$n") is controlled by an HA cluster (HAActive=TRUE). Stopping/starting it outside the cluster may trigger a failover."
     fi
+    return 0
 }
-# Checks status of SAP Systems as a whole without checking individual instances or databases
+
+# R3trans -d until the DB answers. Checked once per SID and execution.
+check_db_connectivity(){
+    local sid=$1 k
+    [[ -n "${DB_CONNECTIVITY_OK[$sid]}" ]] && return 0
+    local retries=$R3TRANS_RETRIES
+    (( testexec )) && retries=1
+    for (( k=1; k<=retries; k++ )); do
+        log "Attempt $k: Checking DB connectivity for ${sid} using R3trans -d..."
+        if query_sidadm "$sid" "R3trans -d"; then
+            log "SAP Application can connect to DB. Proceeding with startup."
+            DB_CONNECTIVITY_OK[$sid]=1
+            return 0
+        fi
+        if (( testexec )); then
+            warn "[TEST MODE] R3trans -d failed for ${sid}. A real start would wait up to $(( R3TRANS_RETRIES * R3TRANS_WAIT ))s and then abort."
+            DB_CONNECTIVITY_OK[$sid]=1
+            return 0
+        fi
+        (( k < retries )) && { log "R3trans -d failed. Waiting ${R3TRANS_WAIT}s before retrying..."; sleep "$R3TRANS_WAIT"; }
+    done
+    err "DB connectivity check failed for ${sid}. Skipping startup."
+    return 1
+}
+
 function_cleanipc(){
-    sid_lower=$1
-    sys_num=$2
-    echo "$(date): Cleaning Shared Memory/semaphores..."
-    echo "$(date): Command: su - ${sid_lower}adm -c \"cleanipc ${sys_num} remove\""
-    if [[ $testexec -eq 0 ]]; then
-        su - ${sid_lower}adm -c "cleanipc ${sys_num} remove"
-    else
-        echo "$(date): [TEST MODE]  su - ${sid_lower}adm -c \"cleanipc ${sys_num} remove\""
+    local sid=$1 nr=$2
+    log "Cleaning Shared Memory/semaphores..."
+    if ! run_sidadm "$sid" "cleanipc ${nr} remove"; then
+        warn "Error cleaning Shared Memory/semaphores for ${sid} instance ${nr}"
     fi
-    if [ $? -ne 0 ]; then
-        echo "$(date): ! Error cleaning Shared Memory/semaphores for system $1"
+    return 0
+}
+
+# Stops or starts instance n
+instance_action(){
+    local action=$1 n=$2
+    local sid="${I_SID[n]}" nr="${I_NR[n]}" type="${I_TYPE[n]}"
+    local desc verb fn
+    desc=$(function_instance_type "$type")
+    if [[ "$action" == "stop" ]]; then
+        verb="Stopping"; fn="StopWait ${SAPCONTROL_TIMEOUT} ${SAPCONTROL_DELAY}"
+    else
+        verb="Starting"; fn="StartWait ${SAPCONTROL_TIMEOUT} ${SAPCONTROL_DELAY}"
+    fi
+    ensure_sapstartsrv "$n" || return 1
+    check_ha "$n" || return 1
+    if [[ "$action" == "start" && ( "$type" == "D" || "$type" == "DVEBMGS" ) ]]; then
+        log "Checking DB connectivity for ${desc} ==> $(inst_label "$n")"
+        check_db_connectivity "$sid" || return 1
+    fi
+    log "${verb} ${desc} ==> $(inst_label "$n")"
+    if ! run_sidadm "$sid" "sapcontrol -nr ${nr} -function ${fn}"; then
+        err "${verb} ${desc} failed: $(inst_label "$n")"
+        return 1
+    fi
+    [[ "$action" == "stop" ]] && function_cleanipc "$sid" "$nr"
+    return 0
+}
+
+# run_types <stop|start> <SID|ALL> <type>... : acts on matching instances, type order first, then file order.
+# Stops at the first error (an ASCS/DB must not be stopped while the application is still up).
+run_types(){
+    local action=$1 target=$2 t n; shift 2
+    for t in "$@"; do
+        for (( n=0; n<${#I_SID[@]}; n++ )); do
+            [[ "${I_TYPE[n]}" == "$t" ]] || continue
+            [[ "$target" == "ALL" || "${I_SID[n]}" == "$target" ]] || continue
+            instance_action "$action" "$n" || return 1
+        done
+    done
+}
+
+# ---------------------------------------------------------------------------
+# SAP instance commands
+# ---------------------------------------------------------------------------
+function_instance_list(){
+    local target; target=$(normalize_target "$1")
+    if (( ! sap_instances_found )); then
+        log "No SAP instances found."
+        return 0
+    fi
+    local n pass
+    # Same order as before: regular instances first, then SMDA (DAA) instances
+    for pass in main daa; do
+        for (( n=0; n<${#I_SID[@]}; n++ )); do
+            [[ "$pass" == "main" && "${I_TYPE[n]}" == "SMDA" ]] && continue
+            [[ "$pass" == "daa"  && "${I_TYPE[n]}" != "SMDA" ]] && continue
+            [[ "$target" == "ALL" || "${I_SID[n]}" == "$target" ]] && log "$(inst_label "$n")"
+        done
+    done
+}
+
+function_instance_status(){
+    local target; target=$(normalize_target "$1")
+    if (( ! sap_instances_found )); then
+        log "No SAP instances found."
+        return 0
+    fi
+    local n rc status_rc=0 found=0
+    for (( n=0; n<${#I_SID[@]}; n++ )); do
+        [[ "$target" == "ALL" || "${I_SID[n]}" == "$target" ]] || continue
+        found=1
+        log "Command: su - ${I_SID[n],,}adm -c \"sapcontrol -nr ${I_NR[n]} -function GetProcessList\""
+        instance_rc "$n"; rc=$?
+        case $rc in
+            3)   echo "RUNNING - $(inst_label "$n")" ;;
+            4)   echo "STOPPED - $(inst_label "$n")"; status_rc=1 ;;
+            0|2) echo "PARTIALLY RUNNING - $(inst_label "$n")"; status_rc=1 ;;
+            *)   echo "UNKNOWN (sapstartsrv not reachable, rc=${rc}) - $(inst_label "$n")"; status_rc=1 ;;
+        esac
+    done
+    if (( ! found )); then
+        err "Instance SID '${target}' not found"
+        return 1
+    fi
+    return $status_rc
+}
+
+function_instance_status_det(){
+    local target; target=$(normalize_target "$1")
+    if (( ! sap_instances_found )); then
+        log "No SAP instances found."
+        return 0
+    fi
+    local n status_rc=0 found=0
+    for (( n=0; n<${#I_SID[@]}; n++ )); do
+        [[ "$target" == "ALL" || "${I_SID[n]}" == "$target" ]] || continue
+        found=1
+        echo "$(inst_label "$n")"
+        echo "Instance Type: ${I_TYPE[n]} - $(function_instance_type "${I_TYPE[n]}")"
+        log "Command: su - ${I_SID[n],,}adm -c \"sapcontrol -nr ${I_NR[n]} -function GetProcessList\""
+        query_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function GetProcessList"
+        (( $? == 3 )) || status_rc=1
+        echo "====================================================="
+    done
+    if (( ! found )); then
+        err "Instance SID '${target}' not found"
+        return 1
+    fi
+    return $status_rc
+}
+
+function_instance_version(){
+    local target; target=$(normalize_target "$1")
+    if (( ! sap_instances_found )); then
+        log "No SAP instances found."
+        return 0
+    fi
+    local n found=0
+    for (( n=0; n<${#I_SID[@]}; n++ )); do
+        [[ "$target" == "ALL" || "${I_SID[n]}" == "$target" ]] || continue
+        found=1
+        echo "$(inst_label "$n")"
+        log "Command: su - ${I_SID[n],,}adm -c \"sapcontrol -nr ${I_NR[n]} -function GetVersionInfo\""
+        query_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function GetVersionInfo"
+        echo "=================================="
+    done
+    if (( ! found )); then
+        err "Instance ${target} not found"
         return 1
     fi
 }
+
 function_system_status(){
-    local s_idx
-    if [[ -z "$1" || "$1" = "all" || "$1" = "None" ]]; then
-        local sap_systems_length=${#sap_systems_array[@]}
-        for (( s_idx=0; s_idx<(${sap_systems_length}); s_idx+=1 )); do 
-            local s_sid=${sap_systems_array[$s_idx]}
-            echo "$(date): === Checking status for SAP system: $s_sid"
-            function_instance_status "$s_sid" || true
-        done 
-    else
-        echo "$(date): === Checking status for SAP system: $1"
-        function_instance_status "$1" || true
-    fi
+    local target; target=$(normalize_target "$1")
+    local sid status_rc=0 sids
+    if [[ "$target" == "ALL" ]]; then sids=$(sap_sids); else sids="$target"; fi
+    for sid in $sids; do
+        log "=== Checking status for SAP system: $sid"
+        function_instance_status "$sid" || status_rc=1
+    done
+    return $status_rc
 }
-# Stops SAP Systems as a whole without stopping individual instances or databases
+
 function_system_stop(){
-    if ! [ "$sap_systems_found" -eq 1 ]; then
-        echo "$(date): No SAP Systems found."
-    else
-        local sap_abap_systems_length=${#sap_abap_systems_array[@]}
-        local sap_java_systems_length=${#sap_java_systems_array[@]}
-        local sap_hdb_systems_length=${#sap_hdb_systems_array[@]}
-        local sap_contentserver_systems_length=${#sap_contentserver_systems_array[@]} 
-        local sap_instances_length=${#sap_instances_array[@]}
-        local sap_scs_instances_length=${#sap_scs_instances_array[@]}
-        local sap_ascs_instances_length=${#sap_ascs_instances_array[@]}
-        local sap_java_instances_length=${#sap_java_instances_array[@]}
-        local sap_abap_instances_length=${#sap_abap_instances_array[@]}
-        local sap_hdb_instances_length=${#sap_hdb_instances_array[@]}
-        local sap_contentserver_instances_length=${#sap_contentserver_instances_array[@]}
-        # Loop to detect sapstartsrv and start if needed. This is required in a OS shutdown/reboot scenario where sapstartsrv might not be running when the script is executed, which would cause the stop/start commands to fail. By starting sapstartsrv if not running, we ensure that the subsequent stop/start commands can execute successfully.
-        # For all     
-        if [[ -z "$1" || "$1" = "all" || "$1" = "None" ]]; then         
-            # Stop JAVA systems first
-            for (( i=0; i<(${sap_java_systems_length}); i+=1 )); do 
-                local sid_lower=${sap_java_systems_array[$i],,}  
-                local SID=${sap_java_systems_array[$i]}                                 
-                local sys_num=""
-                # Stop JAVA instances first
-                for (( j=0; j<(${sap_java_instances_length}); j+=5 )); do 
-                    if [[ "${sap_java_systems_array[$i]}" == "${sap_java_instances_array[$j]}" ]]; then
-                        echo "$(date): Processing JAVA system: ${sap_java_systems_array[$i]}"
-                        sys_num=${sap_java_instances_array[$j+3]}
-                        local instance_type=$(function_instance_type "${sap_java_instances_array[$j+2]}")
-                        echo "$(date): Stopping $instance_type ==> ${sap_java_systems_array[$i]} -> ${sap_java_instances_array[$j+1]}_${sap_java_instances_array[$j+2]}${sap_java_instances_array[$j+3]}_${sap_java_instances_array[$j+4]}"
-                        # echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            # su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartService ${SID}"
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StopWait 900 10"
-                        else
-                            # echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error stopping $instance_type: ${sap_java_instances_array[$i]} --> ${sap_java_instances_array[$i+1]}_${sap_java_instances_array[$i+2]}${sap_java_instances_array[$i+3]}_${sap_java_instances_array[$i+4]}"
-                            return 1
-                        fi
-                        if [[ $testexec -eq 0 ]]; then
-                            function_cleanipc "${sid_lower}" "${sys_num}"
-                        else
-                            echo "$(date): [TEST MODE] function_cleanipc \"${sid_lower}\" \"${sys_num}\""
-                        fi
-                    fi
-                done
-                # Stop SCS instances next
-                for (( j=0; j<(${sap_scs_instances_length}); j+=5 )); do 
-                    if [[ "${sap_java_systems_array[$i]}" == "${sap_scs_instances_array[$j]}" ]]; then
-                        # echo "Found instance $j for system ${sap_systems_array[$i]}"
-                        sys_num=${sap_scs_instances_array[$j+3]}
-                        local instance_type=$(function_instance_type "${sap_scs_instances_array[$j+2]}")
-                        echo "$(date): Stopping $instance_type ==> ${sap_java_systems_array[$i]} -> ${sap_scs_instances_array[$j+1]}_${sap_scs_instances_array[$j+2]}${sap_scs_instances_array[$j+3]}_${sap_scs_instances_array[$j+4]}"
-                        # echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            # su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartService ${SID}"
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StopWait 900 10"
-                        else
-                            # echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error stopping $instance_type: ${sap_scs_instances_array[$i]} --> ${sap_scs_instances_array[$i+1]}_${sap_scs_instances_array[$i+2]}${sap_scs_instances_array[$i+3]}_${sap_scs_instances_array[$i+4]}"
-                            return 1
-                        fi
-                        if [[ $testexec -eq 0 ]]; then
-                            function_cleanipc "${sid_lower}" "${sys_num}"
-                        else
-                            echo "$(date): [TEST MODE] function_cleanipc \"${sid_lower}\" \"${sys_num}\""
-                        fi
-                    fi
-                done
-            done
-            # Then stop non-JAVA systems
-            for (( i=0; i<(${sap_abap_systems_length}); i+=1 )); do
-                local sid_lower=${sap_abap_systems_array[$i],,}                                   
-                local sys_num=""
-                local SID=${sap_abap_systems_array[$i]} 
-                # Stop ABAP Dialog instances first
-                for (( j=0; j<(${sap_abap_instances_length}); j+=5 )); do
-                    if [[ "${sap_abap_systems_array[$i]}" == "${sap_abap_instances_array[$j]}" ]]; then
-                        echo "$(date): Processing ABAP system: ${sap_abap_systems_array[$i]}"
-                        sys_num=${sap_abap_instances_array[$j+3]}
-                        local instance_type=$(function_instance_type "${sap_abap_instances_array[$j+2]}")
-                        echo "$(date): Stopping $instance_type ==> ${sap_abap_systems_array[$i]} -> ${sap_abap_instances_array[$j+1]}_${sap_abap_instances_array[$j+2]}${sap_abap_instances_array[$j+3]}_${sap_abap_instances_array[$j+4]}"
-                        # echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            # su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartService ${SID}"
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StopWait 900 10"
-                        else
-                            # echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error stopping $instance_type: ${sap_abap_instances_array[$i]} --> ${sap_abap_instances_array[$i+1]}_${sap_abap_instances_array[$i+2]}${sap_abap_instances_array[$i+3]}_${sap_abap_instances_array[$i+4]}"
-                            return 1
-                        fi  
-                        if [[ $testexec -eq 0 ]]; then
-                            function_cleanipc "${sid_lower}" "${sys_num}"
-                        else
-                            echo "$(date): [TEST MODE] function_cleanipc \"${sid_lower}\" \"${sys_num}\""
-                        fi
-                    fi
-                done
-                # Stop ASCS instances next
-                for (( j=0; j<(${sap_ascs_instances_length}); j+=5 )); do 
-                    if [[ "${sap_abap_systems_array[$i]}" == "${sap_ascs_instances_array[$j]}" ]]; then
-                        sys_num=${sap_ascs_instances_array[$j+3]}
-                        local instance_type=$(function_instance_type "${sap_ascs_instances_array[$j+2]}")
-                        # echo "System number: $sys_num"
-                        echo "$(date): Stopping $instance_type ==> ${sap_abap_systems_array[$i]} -> ${sap_ascs_instances_array[$j+1]}_${sap_ascs_instances_array[$j+2]}${sap_ascs_instances_array[$j+3]}_${sap_ascs_instances_array[$j+4]}"
-                        # echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            # su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartService ${SID}"
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StopWait 900 10"
-                        else
-                            # echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error stopping $instance_type: ${sap_ascs_instances_array[$i]} --> ${sap_ascs_instances_array[$i+1]}_${sap_ascs_instances_array[$i+2]}${sap_ascs_instances_array[$i+3]}_${sap_ascs_instances_array[$i+4]}"
-                            return 1
-                        fi
-                        if [[ $testexec -eq 0 ]]; then
-                            function_cleanipc "${sid_lower}" "${sys_num}"
-                        else
-                            echo "$(date): [TEST MODE] function_cleanipc \"${sid_lower}\" \"${sys_num}\""
-                        fi  
-                    fi
-                done
-            done
-            # Then, stop Content Servers      
-            for (( i=0; i<(${sap_contentserver_systems_length}); i+=1 )); do 
-                local sid_lower=${sap_contentserver_systems_array[$i],,}
-                local SID=${sap_contentserver_systems_array[$i]}                            
-                local sys_num=""
-                echo "$(date): Processing Content Server system: ${sap_contentserver_systems_array[$i]}"
-                for (( j=0; j<(${sap_contentserver_instances_length}); j+=5 )); do 
-                    if [[ "${sap_contentserver_systems_array[$i]}" == "${sap_contentserver_instances_array[$j]}" ]]; then
-                        sys_num=${sap_contentserver_instances_array[$j+3]}
-                        local instance_type=$(function_instance_type "${sap_contentserver_instances_array[$j+2]}")
-                        echo "$(date): Stopping $instance_type ==> ${sap_contentserver_systems_array[$i]} -> ${sap_contentserver_instances_array[$j+1]}_${sap_contentserver_instances_array[$j+2]}${sap_contentserver_instances_array[$j+3]}_${sap_contentserver_instances_array[$j+4]}"
-                        # echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            # su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartService ${SID}"
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StopWait 900 10"
-                        else
-                            # echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error stopping $instance_type: ${sap_contentserver_instances_array[$i]} --> ${sap_contentserver_instances_array[$i+1]}_${sap_contentserver_instances_array[$i+2]}${sap_contentserver_instances_array[$i+3]}_${sap_contentserver_instances_array[$i+4]}"
-                            return 1
-                        fi
-                        if [[ $testexec -eq 0 ]]; then
-                            function_cleanipc "${sid_lower}" "${sys_num}"
-                        else
-                            echo "$(date): [TEST MODE] function_cleanipc \"${sid_lower}\" \"${sys_num}\""
-                        fi
-                    fi
-                done
-            done
-            # Then, stop HDB systems if any
-            for (( i=0; i<(${sap_hdb_systems_length}); i+=1 )); do 
-                local sid_lower=${sap_hdb_systems_array[$i],,}
-                local SID=${sap_hdb_systems_array[$i]}                             
-                local sys_num=""
-                echo "$(date): Processing HDB system: ${sap_hdb_systems_array[$i]}"
-                for (( j=0; j<(${sap_hdb_instances_length}); j+=5 )); do 
-                    if [[ "${sap_hdb_systems_array[$i]}" == "${sap_hdb_instances_array[$j]}" ]]; then
-                        sys_num=${sap_hdb_instances_array[$j+3]}
-                        local instance_type=$(function_instance_type "${sap_hdb_instances_array[$j+2]}")
-                        echo "$(date): Stopping $instance_type ==> ${sap_hdb_instances_array[$i]} --> ${sap_hdb_instances_array[$i+1]}_${sap_hdb_instances_array[$i+2]}${sap_hdb_instances_array[$i+3]}_${sap_hdb_instances_array[$i+4]}"
-                        # echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            # su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartService ${SID}"
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StopWait 900 10"
-                        else
-                            # echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error stopping $instance_type: ${sap_hdb_instances_array[$i]} --> ${sap_hdb_instances_array[$i+1]}_${sap_hdb_instances_array[$i+2]}${sap_hdb_instances_array[$i+3]}_${sap_hdb_instances_array[$i+4]}"
-                            return 1
-                        fi
-                        if [[ $testexec -eq 0 ]]; then
-                            function_cleanipc "${sid_lower}" "${sys_num}"
-                        else
-                            echo "$(date): [TEST MODE] function_cleanipc \"${sid_lower}\" \"${sys_num}\""
-                        fi
-                    fi
-                done
-            done
-
-        else 
-            local sid_lower=${1,,}
-            local sys_num=""
-            for (( i=0; i<(${sap_java_instances_length}); i+=5 )); do 
-                if [[ "${sap_java_instances_array[$i]}" == "$1" ]]; then
-                        echo "$(date): Processing SAP system ==> $1"
-                        sys_num=${sap_java_instances_array[$i+3]}
-                        local instance_type=$(function_instance_type "${sap_java_instances_array[$i+2]}")
-                        echo "$(date): Stopping $instance_type ==> $1 --> ${sap_java_instances_array[$i+1]}_${sap_java_instances_array[$i+2]}${sap_java_instances_array[$i+3]}_${sap_java_instances_array[$i+4]}"
-                        # echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            # su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartService ${SID}"
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StopWait 900 10"
-                        else
-                            # echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error stopping $instance_type: ${sap_java_instances_array[$i]} --> ${sap_java_instances_array[$i+1]}_${sap_java_instances_array[$i+2]}${sap_java_instances_array[$i+3]}_${sap_java_instances_array[$i+4]}"
-                            return 1
-                        fi
-                        if  [[ $testexec -eq 0 ]]; then
-                            function_cleanipc "${sid_lower}" "${sys_num}"
-                        else
-                            echo "$(date): [TEST MODE] function_cleanipc \"${sid_lower}\" \"${sys_num}\""
-                        fi
-                fi
-            done
-            for (( i=0; i<(${sap_abap_instances_length}); i+=5 )); do 
-                if [[ "${sap_abap_instances_array[$i]}" == "$1" ]]; then
-                        echo "$(date): Processing SAP system ==> $1"
-                        sys_num=${sap_abap_instances_array[$i+3]}
-                        local instance_type=$(function_instance_type "${sap_abap_instances_array[$i+2]}")
-                        echo "$(date): Stopping $instance_type ==> $1 --> ${sap_abap_instances_array[$i+1]}_${sap_abap_instances_array[$i+2]}${sap_abap_instances_array[$i+3]}_${sap_abap_instances_array[$i+4]}"
-                        # echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            # su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartService ${SID}"
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StopWait 900 10"
-                        else
-                            # echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error stopping $instance_type: ${sap_abap_instances_array[$i]} --> ${sap_abap_instances_array[$i+1]}_${sap_abap_instances_array[$i+2]}${sap_abap_instances_array[$i+3]}_${sap_abap_instances_array[$i+4]}"
-                            return 1
-                        fi
-                        if [[ $testexec -eq 0 ]]; then
-                            function_cleanipc "${sid_lower}" "${sys_num}"
-                        else
-                            echo "$(date): [TEST MODE] function_cleanipc \"${sid_lower}\" \"${sys_num}\""
-                        fi
-                fi
-            done
-            for (( i=0; i<(${sap_instances_length}); i+=5 )); do 
-                if [[ "${sap_instances_array[$i]}" == "$1" ]]; then
-                    sys_num=${sap_instances_array[$i+3]}
-                    if [[ "${sap_instances_array[$i+2]}" != D* && "${sap_instances_array[$i+2]}" != "J" ]]; then
-                        echo "$(date): Processing SAP system ==> $1"
-                        local instance_type=$(function_instance_type "${sap_instances_array[$i+2]}")
-                        echo "$(date): Stopping $instance_type instance ==> $1 --> ${sap_instances_array[$i+1]}_${sap_instances_array[$i+2]}${sap_instances_array[$i+3]}_${sap_instances_array[$i+4]}"
-                        # echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            # su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartService ${SID}"
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StopWait 900 10"
-                        else
-                            # echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartService ${SID}\""
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StopWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error stopping $instance_type: ${sap_instances_array[$i]} --> ${sap_instances_array[$i+1]}_${sap_instances_array[$i+2]}${sap_instances_array[$i+3]}_${sap_instances_array[$i+4]}"
-                            return 1
-                        fi
-                        if [[ $testexec -eq 0 ]]; then
-                            function_cleanipc "${sid_lower}" "${sys_num}"
-                        else
-                            echo "$(date): [TEST MODE] function_cleanipc \"${sid_lower}\" \"${sys_num}\""
-                        fi       
-                    fi
-                fi
-            done
-        fi
+    local target; target=$(normalize_target "$1")
+    if (( ! sap_systems_found )); then
+        log "No SAP Systems found."
+        return 0
     fi
-
+    local sid
+    if [[ "$target" == "ALL" ]]; then
+        for sid in $(systems_with_types J SCS); do
+            log "Processing JAVA system: $sid"
+            run_types stop "$sid" J SCS || return 1
+        done
+        for sid in $(systems_with_types D DVEBMGS ASCS); do
+            log "Processing ABAP system: $sid"
+            run_types stop "$sid" D DVEBMGS ASCS || return 1
+        done
+        for sid in $(systems_with_types C); do
+            log "Processing Content Server system: $sid"
+            run_types stop "$sid" C || return 1
+        done
+        for sid in $(systems_with_types HDB); do
+            log "Processing HDB system: $sid"
+            run_types stop "$sid" HDB || return 1
+        done
+    else
+        log "Processing SAP system ==> $target"
+        run_types stop "$target" J D DVEBMGS SCS ASCS C HDB || return 1
+    fi
 }
-# Starts SAP Systems as a whole without starting individual instances or databases
+
 function_system_start(){
-    if ! [ "$sap_systems_found" -eq 1 ]; then
-        echo "$(date): No SAP Systems found."
+    local target; target=$(normalize_target "$1")
+    if (( ! sap_systems_found )); then
+        log "No SAP Systems found."
+        return 0
+    fi
+    local sid
+    if [[ "$target" == "ALL" ]]; then
+        for sid in $(systems_with_types HDB); do
+            log "Processing HDB system: $sid"
+            run_types start "$sid" HDB || return 1
+        done
+        for sid in $(systems_with_types D DVEBMGS ASCS); do
+            log "Processing ABAP system: $sid"
+            run_types start "$sid" ASCS DVEBMGS D || return 1
+        done
+        for sid in $(systems_with_types J SCS); do
+            log "Processing JAVA system: $sid"
+            run_types start "$sid" SCS J || return 1
+        done
+        for sid in $(systems_with_types C); do
+            log "Processing Content Server system: $sid"
+            run_types start "$sid" C || return 1
+        done
     else
-        local sap_abap_systems_length=${#sap_abap_systems_array[@]}
-        local sap_java_systems_length=${#sap_java_systems_array[@]}
-        local sap_hdb_systems_length=${#sap_hdb_systems_array[@]}
-        local sap_contentserver_systems_length=${#sap_contentserver_systems_array[@]}
-        
-        local sap_instances_length=${#sap_instances_array[@]}
-        local sap_scs_instances_length=${#sap_scs_instances_array[@]}
-        local sap_ascs_instances_length=${#sap_ascs_instances_array[@]}
-        local sap_java_instances_length=${#sap_java_instances_array[@]}
-        local sap_abap_instances_length=${#sap_abap_instances_array[@]}
-        local sap_hdb_instances_length=${#sap_hdb_instances_array[@]}
-        local sap_contentserver_instances_length=${#sap_contentserver_instances_array[@]}
-
-        if [[ -z "$1" || "$1" = "all" || "$1" = "None" ]]; then         
-            # Start HDB systems
-            for (( i=0; i<(${sap_hdb_systems_length}); i+=1 )); do 
-                local sid_lower=${sap_hdb_systems_array[$i],,}                                   
-                local sys_num=""
-                echo "$(date): Processing HDB system: ${sap_hdb_systems_array[$i]}"
-                for (( j=0; j<(${sap_hdb_instances_length}); j+=5 )); do 
-                    if [[ "${sap_hdb_systems_array[$i]}" == "${sap_hdb_instances_array[$j]}" ]]; then
-                        sys_num=${sap_hdb_instances_array[$j+3]}
-                        local instance_type=$(function_instance_type "${sap_hdb_instances_array[$j+2]}")
-                        echo "$(date): Starting $instance_type ==> ${sap_hdb_instances_array[$i]} --> ${sap_hdb_instances_array[$i+1]}_${sap_hdb_instances_array[$i+2]}${sap_hdb_instances_array[$i+3]}_${sap_hdb_instances_array[$i+4]}"
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartWait 900 10"
-                        else
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error starting $instance_type: ${sap_hdb_instances_array[$i]} --> ${sap_hdb_instances_array[$i+1]}_${sap_hdb_instances_array[$i+2]}${sap_hdb_instances_array[$i+3]}_${sap_hdb_instances_array[$i+4]}"
-                            return 1
-                        fi           
-                    fi
-                done
-            done
-            # Then start non-JAVA systems
-            for (( i=0; i<(${sap_abap_systems_length}); i+=1 )); do
-                local sid_lower=${sap_abap_systems_array[$i],,}                                   
-                local sys_num=""
-                echo "$(date): Processing ABAP system: ${sap_abap_systems_array[$i]}"
-                # Start ASCS instances
-                for (( j=0; j<(${sap_ascs_instances_length}); j+=5 )); do 
-                    if [[ "${sap_abap_systems_array[$i]}" == "${sap_ascs_instances_array[$j]}" ]]; then
-                        sys_num=${sap_ascs_instances_array[$j+3]}
-                        local instance_type=$(function_instance_type "${sap_ascs_instances_array[$j+2]}")
-                        # echo "System number: $sys_num"
-                        echo "$(date): Starting $instance_type ==> ${sap_abap_systems_array[$i]} -> ${sap_ascs_instances_array[$j+1]}_${sap_ascs_instances_array[$j+2]}${sap_ascs_instances_array[$j+3]}_${sap_ascs_instances_array[$j+4]}"
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartWait 900 10"
-                        else
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error starting $instance_type: ${sap_ascs_instances_array[$i]} --> ${sap_ascs_instances_array[$i+1]}_${sap_ascs_instances_array[$i+2]}${sap_ascs_instances_array[$i+3]}_${sap_ascs_instances_array[$i+4]}"
-                            return 1
-                        fi       
-                    fi
-                done
-                # Start ABAP Dialog instances
-                for (( j=0; j<(${sap_abap_instances_length}); j+=5 )); do
-                    if [[ "${sap_abap_systems_array[$i]}" == "${sap_abap_instances_array[$j]}" ]]; then
-                        sys_num=${sap_abap_instances_array[$j+3]}
-                        local instance_type=$(function_instance_type "${sap_abap_instances_array[$j+2]}")
-                        echo "$(date): Checking DB connectivity for $instance_type ==> ${sap_abap_systems_array[$i]} -> ${sap_abap_instances_array[$j+1]}_${sap_abap_instances_array[$j+2]}${sap_abap_instances_array[$j+3]}_${sap_abap_instances_array[$j+4]}"
-                        db_connectivity=0
-                        for k in {1..30}; do
-                            echo "$(date): Attempt $k: Checking DB connectivity using R3trans -d..."
-                            su - ${sid_lower}"adm" -c "R3trans -d"
-                            if [ $? -eq 0 ]; then
-                                echo "$(date): SAP Application can connect to DB. Proceeding with startup."
-                                db_connectivity=1
-                                break
-                            else
-                                echo "$(date): R3trans -d failed. Waiting 20s before retrying..."
-                                sleep 20
-                            fi
-                        done
-                        if [ $db_connectivity -ne 1 ]; then
-                            echo "$(date): ! DB connectivity check failed for $instance_type: ${sap_abap_instances_array[$i]} --> ${sap_abap_instances_array[$i+1]}_${sap_abap_instances_array[$i+2]}${sap_abap_instances_array[$i+3]}_${sap_abap_instances_array[$i+4]}"
-                            echo "$(date): ! Skipping startup"
-                            return 1
-                        fi
-                        echo "$(date): Starting $instance_type ==> ${sap_abap_systems_array[$i]} -> ${sap_abap_instances_array[$j+1]}_${sap_abap_instances_array[$j+2]}${sap_abap_instances_array[$j+3]}_${sap_abap_instances_array[$j+4]}"
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartWait 900 10"
-                        else
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error starting $instance_type: ${sap_abap_instances_array[$i]} --> ${sap_abap_instances_array[$i+1]}_${sap_abap_instances_array[$i+2]}${sap_abap_instances_array[$i+3]}_${sap_abap_instances_array[$i+4]}"
-                            return 1
-                        fi        
-                    fi
-                done
-            done
-            # Start JAVA systems
-            for (( i=0; i<(${sap_java_systems_length}); i+=1 )); do 
-                local sid_lower=${sap_java_systems_array[$i],,}                                   
-                local sys_num=""
-                echo "$(date): Processing JAVA system: ${sap_java_systems_array[$i]}"
-                # Start SCS instances
-                for (( j=0; j<(${sap_scs_instances_length}); j+=5 )); do 
-                    if [[ "${sap_java_systems_array[$i]}" == "${sap_scs_instances_array[$j]}" ]]; then
-                        # echo "Found instance $j for system ${sap_systems_array[$i]}"
-                        sys_num=${sap_scs_instances_array[$j+3]}
-                        local instance_type=$(function_instance_type "${sap_scs_instances_array[$j+2]}")
-                        echo "$(date): Starting $instance_type ==> ${sap_java_systems_array[$i]} -> ${sap_scs_instances_array[$j+1]}_${sap_scs_instances_array[$j+2]}${sap_scs_instances_array[$j+3]}_${sap_scs_instances_array[$j+4]}"
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartWait 900 10"
-                        else
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error starting $instance_type: ${sap_scs_instances_array[$i]} --> ${sap_scs_instances_array[$i+1]}_${sap_scs_instances_array[$i+2]}${sap_scs_instances_array[$i+3]}_${sap_scs_instances_array[$i+4]}"
-                            return 1
-                        fi       
-                    fi
-                done
-                # Start JAVA instances
-                for (( j=0; j<(${sap_java_instances_length}); j+=5 )); do 
-                    if [[ "${sap_java_systems_array[$i]}" == "${sap_java_instances_array[$j]}" ]]; then
-                        sys_num=${sap_java_instances_array[$j+3]}
-                        local instance_type=$(function_instance_type "${sap_java_instances_array[$j+2]}")
-                        echo "$(date): Starting $instance_type ==> ${sap_java_systems_array[$i]} -> ${sap_java_instances_array[$j+1]}_${sap_java_instances_array[$j+2]}${sap_java_instances_array[$j+3]}_${sap_java_instances_array[$j+4]}"
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartWait 900 10"
-                        else
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error starting $instance_type: ${sap_java_instances_array[$i]} --> ${sap_java_instances_array[$i+1]}_${sap_java_instances_array[$i+2]}${sap_java_instances_array[$i+3]}_${sap_java_instances_array[$i+4]}"
-                            return 1
-                        fi       
-                    fi
-                done
-
-            done
-            # Start Content Servers      
-            for (( i=0; i<(${sap_contentserver_systems_length}); i+=1 )); do 
-                local sid_lower=${sap_contentserver_systems_array[$i],,}                                   
-                local sys_num=""
-                echo "$(date): Processing Content Server system: ${sap_contentserver_systems_array[$i]}"
-                for (( j=0; j<(${sap_contentserver_instances_length}); j+=5 )); do 
-                    if [[ "${sap_contentserver_systems_array[$i]}" == "${sap_contentserver_instances_array[$j]}" ]]; then
-                        sys_num=${sap_contentserver_instances_array[$j+3]}
-                        local instance_type=$(function_instance_type "${sap_contentserver_instances_array[$j+2]}")
-                        echo "$(date): Starting $instance_type ==> ${sap_contentserver_systems_array[$i]} -> ${sap_contentserver_instances_array[$j+1]}_${sap_contentserver_instances_array[$j+2]}${sap_contentserver_instances_array[$j+3]}_${sap_contentserver_instances_array[$j+4]}"
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartWait 900 10"
-                        else
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error starting $instance_type: ${sap_contentserver_instances_array[$i]} --> ${sap_contentserver_instances_array[$i+1]}_${sap_contentserver_instances_array[$i+2]}${sap_contentserver_instances_array[$i+3]}_${sap_contentserver_instances_array[$i+4]}"
-                            return 1
-                        fi 
-                    fi
-                done
-            done
-        else
-            echo "$(date): Processing SAP system ==> $1"
-            local sid_lower=${1,,}
-            local sys_num=""
-            # Start HDB, Content Server, SCS and ASCS instances
-            for (( i=0; i<(${sap_instances_length}); i+=5 )); do 
-                if [[ "${sap_instances_array[$i]}" == "$1" ]]; then
-                    sys_num=${sap_instances_array[$i+3]}
-                    if [[ "${sap_instances_array[$i+2]}" != D* && "${sap_instances_array[$i+2]}" != "J" ]]; then
-                        local instance_type=$(function_instance_type "${sap_instances_array[$i+2]}")
-                        echo "$(date): Starting $instance_type instance ==> $1 --> ${sap_instances_array[$i+1]}_${sap_instances_array[$i+2]}${sap_instances_array[$i+3]}_${sap_instances_array[$i+4]}"
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartWait 900 10"
-                        else
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error starting $instance_type: ${sap_instances_array[$i]} --> ${sap_instances_array[$i+1]}_${sap_instances_array[$i+2]}${sap_instances_array[$i+3]}_${sap_instances_array[$i+4]}"
-                            return 1
-                        fi           
-                    fi
-                fi
-            done
-            # Start ABAP instances
-            for (( i=0; i<(${sap_abap_instances_length}); i+=5 )); do 
-                if [[ "${sap_abap_instances_array[$i]}" == "$1" ]]; then
-                        sys_num=${sap_abap_instances_array[$i+3]}
-                        local instance_type=$(function_instance_type "${sap_abap_instances_array[$i+2]}")
-                        echo "$(date): Checking DB connectivity for $instance_type ==> ${sap_abap_systems_array[$i]} -> ${sap_abap_instances_array[$j+1]}_${sap_abap_instances_array[$j+2]}${sap_abap_instances_array[$j+3]}_${sap_abap_instances_array[$j+4]}"
-                        db_connectivity=0
-                        for i in {1..30}; do
-                            echo "$(date): Attempt $i: Checking DB connectivity using R3trans -d..."
-                            su - ${sid_lower}"adm" -c "R3trans -d"
-                            if [ $? -eq 0 ]; then
-                                echo "$(date): SAP Application can connect to DB. Proceeding with startup."
-                                db_connectivity=1
-                                break
-                            else
-                                echo "$(date): R3trans -d failed. Waiting 10s before retrying..."
-                                sleep 10
-                            fi
-                        done
-                        if [ $db_connectivity -ne 1 ]; then
-                            echo "$(date): ! DB connectivity check failed for $instance_type: ${sap_abap_instances_array[$i]} --> ${sap_abap_instances_array[$i+1]}_${sap_abap_instances_array[$i+2]}${sap_abap_instances_array[$i+3]}_${sap_abap_instances_array[$i+4]}"
-                            echo "$(date): ! Skipping startup"
-                            return 1
-                        fi
-                        echo "$(date): Starting $instance_type ==> $1 --> ${sap_abap_instances_array[$i+1]}_${sap_abap_instances_array[$i+2]}${sap_abap_instances_array[$i+3]}_${sap_abap_instances_array[$i+4]}"
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartWait 900 10"
-                        else
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error starting $instance_type: ${sap_abap_instances_array[$i]} --> ${sap_abap_instances_array[$i+1]}_${sap_abap_instances_array[$i+2]}${sap_abap_instances_array[$i+3]}_${sap_abap_instances_array[$i+4]}"
-                            return 1
-                    fi         
-                fi
-            done
-            # Start JAVA instances
-            for (( i=0; i<(${sap_java_instances_length}); i+=5 )); do 
-                if [[ "${sap_java_instances_array[$i]}" == "$1" ]]; then
-                        sys_num=${sap_java_instances_array[$i+3]}
-                        local instance_type=$(function_instance_type "${sap_java_instances_array[$i+2]}")
-                        echo "$(date): Starting $instance_type ==> $1 --> ${sap_java_instances_array[$i+1]}_${sap_java_instances_array[$i+2]}${sap_java_instances_array[$i+3]}_${sap_java_instances_array[$i+4]}"
-                        echo "$(date): Command: su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        if [[ $testexec -eq 0 ]]; then
-                            su - ${sid_lower}"adm" -c "sapcontrol -nr ${sys_num} -function StartWait 900 10"
-                        else
-                            echo "$(date): [TEST MODE] su - ${sid_lower}adm -c \"sapcontrol -nr ${sys_num} -function StartWait 900 10\""
-                        fi
-                        if [ $? -ne 0 ]; then
-                            echo "$(date): ! Error starting $instance_type: ${sap_java_instances_array[$i]} --> ${sap_java_instances_array[$i+1]}_${sap_java_instances_array[$i+2]}${sap_java_instances_array[$i+3]}_${sap_java_instances_array[$i+4]}"
-                            return 1
-                        fi
-                fi
-            done
-        fi
+        log "Processing SAP system ==> $target"
+        run_types start "$target" HDB ASCS SCS C DVEBMGS D J || return 1
     fi
 }
-# Restarts SAP Systems as a whole without restarting individual instances or databases
+
 function_system_restart(){
-    if ! [ "$sap_instances_found" -eq 1 ]; then
-        echo "$(date): No SAP Systems found."
-    else
-        if ! function_system_stop $1; then
-            echo "$(date): ! Error: Failed to stop system $1. Aborting restart."
-            return 1
-        elif ! function_system_start $1; then
-            echo "$(date): ! Error: Failed to start system $1 after stopping."
-            return 1
-        fi
+    if (( ! sap_systems_found )); then
+        log "No SAP Systems found."
+        return 0
     fi
-}
-# Stops SAP Systems and associated non-hdb databases
-function_all_stop(){
-    local sid="${1^^}"
-    if [[ -z "$sid" || "$sid" = "ALL" || "$sid" = "NONE" ]]; then
-        sid="ALL"
-    fi
-    if [[ "$sid" == "ALL" ]]; then
-        if ! function_system_stop all; then
-            echo "$(date): ! Error stopping SAP systems."
-            return 1
-        elif ! function_db_stop all; then
-            echo "$(date): ! Error stopping databases."
-            return 1
-        fi
-    else
-        if ! function_system_stop "$sid"; then
-            echo "$(date): ! Error stopping SAP systems associated with database $sid."
-            return 1
-        elif ! function_db_stop "$sid"; then
-            echo "$(date): ! Error stopping database $sid."
-            return 1
-        fi
-    fi
-}
-function_all_start(){
-    local sid="${1^^}"
-    if [[ -z "$sid" || "$sid" = "ALL" || "$sid" = "NONE" ]]; then
-        sid="ALL"
-    fi
-    if [[ "$sid" == "ALL" ]]; then
-        if ! function_db_start all; then
-            echo "$(date): ! Error starting databases."
-            return 1
-        elif ! function_system_start all; then
-            echo "$(date): ! Error starting SAP systems."
-            return 1
-        fi
-    else
-        if ! function_db_start "$sid"; then
-            echo "$(date): ! Error starting database $sid."
-            return 1
-        elif ! function_system_start "$sid"; then
-            echo "$(date): ! Error starting SAP systems associated with database $sid."
-            return 1
-        fi
-    fi
-}
-function_all_restart(){
-    local sid="${1^^}"
-    if [[ -z "$sid" || "$sid" = "ALL" || "$sid" = "NONE" ]]; then
-        sid="ALL"
-    fi
-    if [[ "$sid" == "ALL" ]]; then
-        if ! function_all_stop; then
-            echo "$(date): ! Error restarting all SAP systems and databases."
-            return 1
-        elif ! function_all_start; then
-            echo "$(date): ! Error restarting all SAP systems and databases."
-            return 1
-        fi
-    else
-        if ! function_all_stop "$sid"; then
-            echo "$(date): ! Error restarting SAP systems associated with database $sid."
-            return 1
-        elif ! function_all_start "$sid"; then
-            echo "$(date): ! Error restarting database $sid."
-            return 1
-        fi
-    fi
-}
-function_all_status(){
-    local overall_exit_status=0
-    if ! function_system_status $1; then
-        overall_exit_status=1
-    fi
-    if ! function_db_status $1; then
-        overall_exit_status=1
-    fi
-    return $overall_exit_status
-}
-function_oracle_listener() {
-    # Variables
-    local SID ACTION ORA_USER LISTENER_NAME RC
-    SID="$1"
-    ACTION="$2"
-    # Validate number of arguments
-    [ $# -ne 2 ] && {
-        echo "ERROR: Usage: function_oracle_listener <SID> <check|start|stop>"
+    if ! function_system_stop "$1"; then
+        err "Failed to stop system $1. Aborting restart."
         return 1
-    }
-    # Validate ACTION argument
+    fi
+    if ! function_system_start "$1"; then
+        err "Failed to start system $1 after stopping."
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Database commands
+# ---------------------------------------------------------------------------
+db_type_friendly_name(){
+    case $1 in
+        hdb)     echo "SAP HANA" ;;
+        ora)     echo "Oracle" ;;
+        db2)     echo "IBM DB2" ;;
+        syb)     echo "SAP ASE (Sybase)" ;;
+        ada|sap) echo "SAP MaxDB" ;;
+        *)       echo "Unknown" ;;
+    esac
+}
+
+function_db_type(){
+    if (( ! db_systems_found )); then
+        log "No database instances found."
+        return 1
+    fi
+    local db_name="${1^^}" line type
+    if [[ -z "$db_name" || ( ${#db_name} -ne 3 && "$db_name" != *@* ) ]]; then
+        err "Database name not supplied or not having exactly 3 characters"
+        return 1
+    fi
+    line=$(grep -E "Database name: ${db_name}(,|[[:space:]]|$)" <<<"$DB_LIST_RAW" | head -1)
+    if [[ -z "$line" || "$line" != *"Type: "* ]]; then
+        err "Unable to find database '${db_name}' in saphostctrl output"
+        return 1
+    fi
+    type="${line#*Type: }"
+    echo "${type%%,*}"
+}
+
+function_db_list(){
+    if (( ! db_systems_found )); then
+        log "No database instances found."
+        return 0
+    fi
+    local db
+    for db in "${DB_SYSTEMS[@]}"; do
+        echo "$db : $(db_type_friendly_name "$(function_db_type "$db")")"
+    done
+}
+
+# Exit code 1 if the database is not running or the status can not be read
+function_db_status(){
+    if (( ! db_systems_found )); then
+        log "No database instances found."
+        return 0
+    fi
+    local db_name; db_name=$(normalize_target "$1")
+    if [[ "$db_name" == "ALL" ]]; then
+        local db status_rc=0
+        for db in "${DB_SYSTEMS[@]}"; do
+            function_db_status "$db" || status_rc=1
+        done
+        return $status_rc
+    fi
+    local db_type out rc
+    echo "=== Checking status for database: $db_name"
+    if ! db_type=$(function_db_type "$db_name"); then
+        echo "$db_type"
+        err "Unable to determine database type for $db_name"
+        return 1
+    fi
+    log "Command: ${SAPHOSTCTRL} -function GetDatabaseStatus -dbname $db_name -dbtype $db_type"
+    out=$("$SAPHOSTCTRL" -function GetDatabaseStatus -dbname "$db_name" -dbtype "$db_type" 2>&1); rc=$?
+    log "Database Type: $(db_type_friendly_name "$db_type")"
+    echo "$out - $db_name"
+    if (( rc != 0 )); then
+        err "Error executing GetDatabaseStatus for $db_name (rc=$rc)"
+        return 1
+    fi
+    grep -qiE 'Database Status:[[:space:]]*Running' <<<"$out" || return 1
+    return 0
+}
+
+function_oracle_listener(){
+    if [[ $# -ne 2 ]]; then
+        err "Usage: function_oracle_listener <SID> <check|start|stop>"
+        return 1
+    fi
+    local SID="${1^^}" ACTION="${2,,}" ORA_USER LISTENER_NAME
     case "$ACTION" in
         check|start|stop) ;;
-        *)
-            echo "ERROR: Invalid action '$ACTION'"
-            return 1
-            ;;
+        *) err "Invalid action '$ACTION'"; return 1 ;;
     esac
-    # Validate SID format (exactly 3 alphanumeric characters)
-    [[ ! "$SID" =~ ^[A-Z0-9]{3}$ ]] && {
-        echo "ERROR: SID must be exactly 3 alphanumeric characters"
+    if [[ ! "$SID" =~ ^[A-Z0-9]{3}$ ]]; then
+        err "SID must be exactly 3 alphanumeric characters"
         return 2
-    }   
-
-    # Convert SID to uppercase, ACTION to lowercase, and construct ORA_USER in lowercase
-    SID="$(echo "$SID" | tr '[:lower:]' '[:upper:]')"
-    ACTION="$(echo "$ACTION" | tr '[:upper:]' '[:lower:]')"
-    ORA_USER="ora$(echo "$SID" | tr '[:upper:]' '[:lower:]')"    
-    
-    # Retrieve the listener name from the listener.ora file, defaulting to 'LISTENER' if not found
+    fi
+    ORA_USER="ora${SID,,}"
+    # Listener name from listener.ora, 'LISTENER' if not found
     LISTENER_NAME=$(su - "$ORA_USER" -c "grep -iE '^[[:blank:]]*[[:alpha:]_][[:alnum:]_]*[[:blank:]]*=[[:blank:]]*\$' \"\$ORACLE_HOME/network/admin/listener.ora\" | grep -vi '^[[:blank:]]*SID' | awk -F= '{gsub(/[[:blank:]]/, \"\", \$1); print \$1}' | head -1")
-    [ -z "$LISTENER_NAME" ] && LISTENER_NAME='LISTENER'
-    
-    # Uncomment the following line for debugging purposes
-    # echo "variables: SID=$SID, ACTION=$ACTION, ORA_USER=$ORA_USER, LISTENER_NAME=$LISTENER_NAME"
-
-    # Main logic to perform the specified action on the Oracle listener
-    case "$ACTION" in
-            check)
-                echo "Checking status of listener '$LISTENER_NAME' for SID '$SID'..."
-                echo "Command: su - \"$ORA_USER\" -c \"lsnrctl status ${LISTENER_NAME}\""
-                su - "$ORA_USER" -c "lsnrctl status ${LISTENER_NAME}"
-                ;;
-            start)
-                echo "Starting listener '$LISTENER_NAME' for SID '$SID'..."
-                echo "Command: su - \"$ORA_USER\" -c \"lsnrctl start ${LISTENER_NAME}\""
-                su - "$ORA_USER" -c "lsnrctl start ${LISTENER_NAME}"
-                ;;
-            stop)
-                echo "Stopping listener '$LISTENER_NAME' for SID '$SID'..."
-                echo "Command: su - \"$ORA_USER\" -c \"lsnrctl stop ${LISTENER_NAME}\""
-                su - "$ORA_USER" -c "lsnrctl stop ${LISTENER_NAME}"
-                ;;
-        esac
-    RC=$?
-    return $RC
+    [[ -z "$LISTENER_NAME" ]] && LISTENER_NAME="LISTENER"
+    log "${ACTION^} listener '$LISTENER_NAME' for SID '$SID'..."
+    local cmd="lsnrctl ${ACTION/check/status} ${LISTENER_NAME}"
+    log "Command: su - ${ORA_USER} -c \"${cmd}\""
+    if [[ "$ACTION" != "check" ]] && (( testexec )); then
+        log "[TEST MODE] Not executed"
+        return 0
+    fi
+    su - "$ORA_USER" -c "$cmd"
 }
-function_load_config() {
-    local find_sap_systems_error=0
-    local find_db_systems_error=0
-    if ! function_find_sap_instances; then
-        find_sap_systems_error=1
+
+# db_action <stop|start> <DBNAME> : one database, with -force retry and Oracle listener
+db_action(){
+    local action=$1 db_name=$2 db_type fn verb
+    if [[ "$action" == "stop" ]]; then fn="StopDatabase"; verb="Stopping"; else fn="StartDatabase"; verb="Starting"; fi
+    if ! db_type=$(function_db_type "$db_name"); then
+        echo "$db_type"
+        err "Unable to determine database type for $db_name"
+        return 1
     fi
-    if ! function_find_db_systems; then
-        find_db_systems_error=1
+    log "=== ${verb} database $db_name of type $db_type..."
+    if run_hostctrl -function "$fn" -dbname "$db_name" -dbtype "$db_type"; then
+        log "=== ${verb} database $db_name finished successfully."
+    else
+        warn "${verb} database $db_name failed. Trying with force option..."
+        if run_hostctrl -function "$fn" -dbname "$db_name" -dbtype "$db_type" -force; then
+            log "=== ${verb} database $db_name finished successfully with force option."
+        else
+            err "${verb} database $db_name failed even with force option."
+            return 1
+        fi
     fi
-    if [[ $find_sap_systems_error -eq 1 && $find_db_systems_error -eq 1 ]]; then
-        echo "$(date): ! Error: No SAP or database systems found."
+    # Oracle listeners are not stopped/started by saphostctrl
+    if [[ "$db_type" == "ora" ]]; then
+        log "=== ${verb} Oracle listener for database $db_name..."
+        function_oracle_listener "$db_name" "$action" || warn "Oracle listener ${action} for $db_name returned an error"
+    fi
+    return 0
+}
+
+function_db_stop_start(){
+    local action=$1 db_name; db_name=$(normalize_target "$2")
+    if (( ! db_systems_found )); then
+        log "No database instances found to ${action}."
+        return 0
+    fi
+    if [[ "$db_name" != "ALL" ]]; then
+        db_action "$action" "$db_name"
+        return $?
+    fi
+    local db db_type exit_rc=0
+    for db in "${DB_SYSTEMS[@]}"; do
+        db_type=$(function_db_type "$db" 2>/dev/null)
+        if [[ "$db_type" == "hdb" ]]; then
+            log "Database $db is a HANA database, it is handled as an SAP instance. Skipping."
+            continue
+        fi
+        db_action "$action" "$db" || exit_rc=1
+    done
+    return $exit_rc
+}
+function_db_stop(){  function_db_stop_start stop "$1"; }
+function_db_start(){ function_db_stop_start start "$1"; }
+
+function_db_restart(){
+    if (( ! db_systems_found )); then
+        log "No database instances found to restart."
+        return 0
+    fi
+    function_db_stop "$1" || return 1
+    function_db_start "$1" || return 1
+}
+
+# ---------------------------------------------------------------------------
+# Combined commands
+# ---------------------------------------------------------------------------
+function_all_stop(){
+    local sid; sid=$(normalize_target "$1")
+    if [[ "$sid" == "ALL" ]]; then
+        function_system_stop ALL || { err "Error stopping SAP systems."; return 1; }
+        function_db_stop ALL     || { err "Error stopping databases."; return 1; }
+        return 0
+    fi
+    if in_list "$sid" $(sap_sids); then
+        function_system_stop "$sid" || { err "Error stopping SAP system $sid."; return 1; }
+    else
+        log "No SAP instances of $sid on this host."
+    fi
+    if in_list "$sid" "${DB_SYSTEMS[@]}"; then
+        function_db_stop "$sid" || { err "Error stopping database $sid."; return 1; }
+    else
+        log "No database $sid on this host (HANA databases are handled as instances with their own SID)."
+    fi
+}
+
+function_all_start(){
+    local sid; sid=$(normalize_target "$1")
+    if [[ "$sid" == "ALL" ]]; then
+        function_db_start ALL     || { err "Error starting databases."; return 1; }
+        function_system_start ALL || { err "Error starting SAP systems."; return 1; }
+        return 0
+    fi
+    if in_list "$sid" "${DB_SYSTEMS[@]}"; then
+        function_db_start "$sid" || { err "Error starting database $sid."; return 1; }
+    else
+        log "No database $sid on this host (HANA databases are handled as instances with their own SID)."
+    fi
+    if in_list "$sid" $(sap_sids); then
+        function_system_start "$sid" || { err "Error starting SAP system $sid."; return 1; }
+    else
+        log "No SAP instances of $sid on this host."
+    fi
+}
+
+function_all_restart(){
+    local sid; sid=$(normalize_target "$1")
+    function_all_stop "$sid"  || { err "Error stopping during restart of $sid."; return 1; }
+    function_all_start "$sid" || { err "Error starting during restart of $sid."; return 1; }
+}
+
+function_all_status(){
+    local sid status_rc=0
+    sid=$(normalize_target "$1")
+    if [[ "$sid" == "ALL" ]] || in_list "$sid" $(sap_sids); then
+        function_system_status "$sid" || status_rc=1
+    fi
+    if [[ "$sid" == "ALL" ]] || in_list "$sid" "${DB_SYSTEMS[@]}"; then
+        function_db_status "$sid" || status_rc=1
+    fi
+    return $status_rc
+}
+
+# ---------------------------------------------------------------------------
+# Runtime setup
+# ---------------------------------------------------------------------------
+setup_logging(){
+    if [[ -L "$LOG_FILE" ]]; then
+        echo "$(date): ! Error: log file $LOG_FILE is a symbolic link. Refusing to write." >&2
+        exit 1
+    fi
+    if [[ -f "$LOG_FILE" ]] && (( $(stat -c %s "$LOG_FILE" 2>/dev/null || echo 0) > LOG_MAX_BYTES )); then
+        mv -f "$LOG_FILE" "${LOG_FILE}.1"
+    fi
+    if ( umask 027; : >> "$LOG_FILE" ) 2>/dev/null; then
+        exec > >(tee -a "$LOG_FILE") 2>&1
+    else
+        echo "$(date): ! Warning: cannot write to $LOG_FILE, logging only to the terminal." >&2
+    fi
+}
+
+acquire_lock(){
+    command -v flock >/dev/null 2>&1 || { warn "flock not available, no protection against parallel runs."; return 0; }
+    if ! { exec 9>>"$LOCK_FILE"; } 2>/dev/null; then
+        warn "Cannot open lock file $LOCK_FILE, no protection against parallel runs."
+        return 0
+    fi
+    if ! flock -n 9; then
+        err "Another ${SCRIPT_NAME} start/stop is already running (lock $LOCK_FILE)."
         exit 1
     fi
 }
 
-## Main script logic
-# Check if the number of arguments is correct
-if [ "$#" -lt 1 ] || [ "$1" = "help" ]; then
-    function_display_help
-    exit 0
+# Exits if a SID is not known on this host. $1 = target, $2.. = valid SIDs
+require_known_sid(){
+    local target=$1; shift
+    [[ "$target" == "ALL" ]] && return 0
+    in_list "$target" "$@" && return 0
+    err "SID '$target' not found on this host. Known: ${*:-none}"
+    exit 1
+}
+
+require_option(){
+    if [[ -z "$1" ]]; then
+        err "'option' is required for '$2' command."
+        function_display_help
+        exit 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+if [[ "$1" == "--dry-run" || "$1" == "--test" ]]; then
+    testexec=1
+    shift
 fi
 
-# Assign arguments to variables
 command=$1
 arg2=$2
-arg3=$3
-arg4=$4
 
-if [[ "$command" == "version" || "$command" == "-version" || "$command" == "-v" ]]; then
-    function_script_version
-    exit 0
-fi
-
-# Validate arg1 and command
-NEWLINE=$'\n'
-
-if [ "$testexec" -eq 0 ]; then
-    message="$(date): --> NEW EXECUTION <--${NEWLINE}$(date): $(function_script_version)${NEWLINE}$(date): Script called with command: $command and option: $arg2"
-else
-    message="$(date): --> NEW EXECUTION IN TEST MODE !!<--${NEWLINE}$(date): $(function_script_version)${NEWLINE}$(date): Script called with command: $command and option: $arg2"
-fi
-case $command in
-    instance_list)
-        echo "$message"
-        function_load_config
-        function_instance_list $arg2
-        ;;
-    instance_status)
-        echo "$message"
-        function_load_config
-        function_instance_status $arg2
-        ;;
-    instance_status_det)
-        echo "$message"
-        function_load_config
-        function_instance_status_det $arg2
-        ;;
-    instance_version)
-        echo "$message"
-        function_load_config
-        function_instance_version $arg2
-        ;;
-    system_stop)
-        echo "$message"
-        function_load_config
-        if [[ -z "$arg2" ]]; then
-            echo "$(date): ! Error: 'option' is required for 'system_stop' command."
-            function_display_help
-            exit 1
-        fi
-        function_system_stop $arg2
-        ;;
-    system_start)
-        echo "$message"
-        function_load_config
-        if [[ -z "$arg2" ]]; then
-            echo "$(date): ! Error: 'option' is required for 'system_start' command."
-            function_display_help
-            exit 1
-        fi
-        function_system_start $arg2
-        ;;
-    system_restart)
-        echo "$message"
-        function_load_config
-        if [[ -z "$arg2" ]]; then   
-            echo "$(date): ! Error: 'option' is required for 'system_restart' command."
-            function_display_help
-            exit 1
-        fi
-        function_system_restart $arg2
-        ;;
-    system_status)
-        echo "$message"
-        function_load_config
-        function_system_status $arg2
-        ;;
-    db_list)
-        echo "$message"
-        function_load_config
-        function_db_list
-        ;;
-    db_status)
-        echo "$message"
-        function_load_config
-        function_db_status $arg2
-        ;;
-    db_stop)
-        echo "$message"
-        function_load_config
-        if [[ -z "$arg2" ]]; then
-            echo "$(date): ! Error: 'option' is required for 'db_stop' command."
-            function_display_help
-            exit 1
-        fi
-        function_db_stop $arg2
-        ;;
-    db_start)
-        echo "$message"
-        function_load_config
-        if [[ -z "$arg2" ]]; then
-            echo "$(date): ! Error: 'option' is required for 'db_start' command."
-            function_display_help
-            exit 1
-        fi
-        function_db_start $arg2
-        ;;
-    db_restart)
-        echo "$message"
-        function_load_config
-        if [[ -z "$arg2" ]]; then
-            echo "$(date): ! Error: 'option' is required for 'db_restart' command."
-            function_display_help
-            exit 1
-        fi
-        function_db_restart $arg2
-        ;;
-    db_type)
-        echo "$message"
-        function_load_config
-        function_db_type $arg2
-        ;;
-    all_stop)
-        echo "$message"
-        function_load_config
-        function_all_stop $arg2
-        ;;
-    all_start)
-        echo "$message"
-        function_load_config
-        function_all_start $arg2
-        ;;
-    all_restart)
-        echo "$message"
-        function_load_config
-        function_all_restart $arg2
-        ;;
-    all_status)
-        echo "$message"
-        function_load_config
-        function_all_status $arg2
-        ;;
+case "$command" in
+    ""|help|-h|--help|-help)
+        function_display_help; exit 0 ;;
     version|-v|--version|-version)
-        echo "$message"
-        function_script_version
-        ;;
-    help|-h|--help|-help)
-        echo "$message"
-        function_display_help
-        ;;
-    # find_saprouter)
-    #     function_find_saprouters
-    #     ;;
-    *)
-        echo "$(date): ! Error: Unknown command '$command'."
-        function_display_help
-        exit 1
-        ;;
+        function_script_version; exit 0 ;;
 esac
+
+setup_logging
+
+if (( EUID != 0 )); then
+    err "This script must be run as root."
+    exit 1
+fi
+
+if (( testexec )); then
+    log "--> NEW EXECUTION IN TEST MODE !!<--"
+else
+    log "--> NEW EXECUTION <--"
+fi
+log "$(function_script_version)"
+log "Script called with command: $command and option: $arg2"
+
+# 'instance_status detail' is documented as the detailed status
+if [[ "$command" == "instance_status" && "${arg2,,}" == "detail" ]]; then
+    command="instance_status_det"; arg2="all"
+fi
+
+target=$(normalize_target "$arg2")
+
+case "$command" in
+    system_stop|system_start|system_restart|db_stop|db_start|db_restart|all_stop|all_start|all_restart)
+        acquire_lock ;;
+esac
+
+function_load_config
+
+rc=0
+case "$command" in
+    instance_list)
+        require_known_sid "$target" $(all_instance_sids)
+        function_instance_list "$target"; rc=$? ;;
+    instance_status)
+        require_known_sid "$target" $(all_instance_sids)
+        function_instance_status "$target"; rc=$? ;;
+    instance_status_det)
+        require_known_sid "$target" $(all_instance_sids)
+        function_instance_status_det "$target"; rc=$? ;;
+    instance_version)
+        require_known_sid "$target" $(all_instance_sids)
+        function_instance_version "$target"; rc=$? ;;
+    system_status)
+        require_known_sid "$target" $(sap_sids)
+        function_system_status "$target"; rc=$? ;;
+    system_stop|system_start|system_restart)
+        require_option "$arg2" "$command"
+        require_known_sid "$target" $(sap_sids)
+        "function_${command}" "$target"; rc=$? ;;
+    db_list)
+        function_db_list; rc=$? ;;
+    db_status)
+        function_db_status "$target"; rc=$? ;;
+    db_stop|db_start|db_restart)
+        require_option "$arg2" "$command"
+        "function_${command}" "$target"; rc=$? ;;
+    db_type)
+        require_option "$arg2" "$command"
+        function_db_type "$arg2"; rc=$? ;;
+    all_stop|all_start|all_restart|all_status)
+        require_known_sid "$target" $(sap_sids) "${DB_SYSTEMS[@]}"
+        "function_${command}" "$target"; rc=$? ;;
+    *)
+        err "Unknown command '$command'."
+        function_display_help
+        rc=1 ;;
+esac
+
+if (( rc == 0 )); then log "Finished successfully (rc=0)."; else log "Finished with errors (rc=$rc)."; fi
+exit $rc
