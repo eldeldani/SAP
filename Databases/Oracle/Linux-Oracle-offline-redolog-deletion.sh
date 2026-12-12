@@ -1,5 +1,12 @@
 #!/bin/bash
 
+# This script checks the usage of the filesystem where Oracle redo logs are stored and deletes .dbf files older than 60 minutes if the usage exceeds a specified threshold.
+# Usage: ./Linux-Oracle-offline-redolog-deletion.sh <SID> <threshold_percentage>
+# Example: ./Linux-Oracle-offline-redolog-deletion.sh ORCL 80
+# The script takes two arguments: the Oracle SID and the threshold percentage. 
+# It checks if the filesystem usage exceeds the threshold and deletes .dbf files older than 60 minutes 
+# if necessary.
+
 PATH='/usr/sbin:/usr/bin:/sbin:/bin'
 export PATH
 LC_ALL=C
