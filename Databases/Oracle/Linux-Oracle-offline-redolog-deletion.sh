@@ -1,8 +1,9 @@
 #!/bin/bash
 #
 # Watches /oracle/<SID>/oraarch in a loop. Every <interval_seconds> it checks
-# the filesystem usage; if it is above <threshold_percentage>, it deletes the
-# offline redo log files (*.dbf) older than 60 minutes.
+# the filesystem usage; if it is at or above <threshold_percentage>, it deletes
+# the oldest offline redo log files (*.dbf) one by one, until usage is just
+# below the threshold. Files newer than 60 minutes are never deleted.
 # Everything it does is written to a log file (and to stdout).
 #
 # Usage:
@@ -118,31 +119,40 @@ while [ "$RUNNING" -eq 1 ]; do
             log_error "Could not determine filesystem usage for $FILESYSTEM"
             ;;
         *)
-            if [ "$USAGE" -gt "$THRESHOLD" ]; then
-                log "USAGE=${USAGE}% > ${THRESHOLD}%: deleting .dbf files older than ${MIN_AGE_MINUTES} minutes."
+            if [ "$USAGE" -ge "$THRESHOLD" ]; then
+                log "USAGE=${USAGE}% >= ${THRESHOLD}%: deleting oldest .dbf files (older than ${MIN_AGE_MINUTES} min) until usage < ${THRESHOLD}%."
 
-                # -print before -delete: each file is logged as it is deleted,
-                # so the log shows exactly what was removed.
+                # Candidates sorted by modification time, oldest first.
+                # Delete one at a time and re-check usage after each one.
                 COUNT=0
                 while IFS= read -r f; do
-                    log "Deleted: $f"
-                    COUNT=$((COUNT + 1))
-                done < <(find "$FILESYSTEM" -type f -name '*.dbf' -mmin +"$MIN_AGE_MINUTES" -print -delete 2>>"$LOGFILE")
-
-                # Exit status of the find in the process substitution.
-                wait $! 2>/dev/null
-                rc=$?
-                if [ "$rc" -ne 0 ] && [ "$rc" -ne 127 ]; then
-                    log_error "find/delete returned rc=$rc (see messages above)"
-                fi
+                    [ "$RUNNING" -eq 1 ] || break
+                    if rm -f -- "$f" 2>>"$LOGFILE"; then
+                        COUNT=$((COUNT + 1))
+                        USAGE=$(get_usage)
+                        log "Deleted: $f (USAGE now ${USAGE}%)"
+                    else
+                        log_error "Could not delete: $f"
+                    fi
+                    case "$USAGE" in
+                        ''|*[!0-9]*)
+                            log_error "Could not determine filesystem usage; stopping deletion for this cycle."
+                            break
+                            ;;
+                    esac
+                    [ "$USAGE" -lt "$THRESHOLD" ] && break
+                done < <(find "$FILESYSTEM" -type f -name '*.dbf' -mmin +"$MIN_AGE_MINUTES" -printf '%T@ %p\n' 2>>"$LOGFILE" |
+                         sort -n | cut -d' ' -f2-)
 
                 if [ "$COUNT" -eq 0 ]; then
-                    log "No .dbf files older than ${MIN_AGE_MINUTES} minutes to delete."
+                    log "WARNING: No .dbf files older than ${MIN_AGE_MINUTES} minutes to delete; usage still ${USAGE}%."
+                elif [ "$USAGE" -lt "$THRESHOLD" ] 2>/dev/null; then
+                    log "$COUNT file(s) deleted. USAGE now ${USAGE}% < ${THRESHOLD}%."
                 else
-                    log "$COUNT file(s) deleted. USAGE now: $(get_usage)%"
+                    log "WARNING: $COUNT file(s) deleted but USAGE is still ${USAGE}% (no more files older than ${MIN_AGE_MINUTES} min)."
                 fi
             else
-                log "USAGE=${USAGE}% <= ${THRESHOLD}%: nothing to do."
+                log "USAGE=${USAGE}% < ${THRESHOLD}%: nothing to do."
             fi
             ;;
     esac
