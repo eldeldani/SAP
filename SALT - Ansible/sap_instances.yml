@@ -1,16 +1,115 @@
 ---
+# Deploys and runs sap_instances.sh (>= 2.1.0) on the target hosts.
+#
+# Examples:
+#   ansible-playbook -i <inventory> sap_instances.yml -e "target_hosts=TYSV096* command=all_status SID=all"
+#   ansible-playbook -i <inventory> sap_instances.yml -e "target_hosts=TYSV096* command=system_stop SID=PRD dry_run=true"
+#   ansible-playbook -i <inventory> sap_instances.yml -e "target_hosts=TYSV096* command=all_stop SID=all" --check   (= dry_run)
+#
+# Variables:
+#   target_hosts    (required) host pattern
+#   command         (required) sap_instances.sh command (see allowed_commands)
+#   SID             SID, DB name (e.g. PRD or HDP@HDP) or all. Default: all
+#   dry_run         true -> script runs with --dry-run (also enabled by ansible --check). Default: false
+#   fail_on_status  true -> status commands fail when something is not running. Default: false
+#   sap_env         extra environment for the script, e.g. -e '{"sap_env": {"HA_ABORT": "1"}}'
+#   run_timeout     max seconds for the script (async). Default: 7200
 - name: Deploy and execute SAP Instances script
   hosts: "{{ target_hosts }}"
   become: true
+  gather_facts: false
   vars:
     command: ""
-    SID: ""
+    SID: "all"
+    dry_run: false
+    fail_on_status: false
+    sap_env: {}
+    run_timeout: 7200
+    script_src: /data/ansible-data/customer-data/scripts/sap_instances.sh
+    script_dest: /usr/local/sbin/sap_instances.sh
+    allowed_commands:
+      - instance_list
+      - instance_status
+      - instance_status_det
+      - instance_version
+      - system_status
+      - system_stop
+      - system_start
+      - system_restart
+      - db_list
+      - db_status
+      - db_stop
+      - db_start
+      - db_restart
+      - db_type
+      - all_stop
+      - all_start
+      - all_restart
+      - all_status
+      - version
+      - help
+    # Read-only commands: rc=1 only means "something is not running", not an execution error
+    status_commands:
+      - instance_list
+      - instance_status
+      - instance_status_det
+      - instance_version
+      - system_status
+      - db_list
+      - db_status
+      - db_type
+      - all_status
+      - version
+      - help
+    sap_sid: "{{ SID | default('all', true) | string }}"
+    sap_dry_run: "{{ (dry_run | bool) or ansible_check_mode }}"
   tasks:
+    - name: Validate parameters
+      ansible.builtin.assert:
+        that:
+          - command in allowed_commands
+          - sap_sid is match('^([A-Za-z0-9]{3}(@[A-Za-z0-9]{3})?|all|ALL|None)$')
+        fail_msg: >-
+          Invalid parameters: command='{{ command }}' SID='{{ sap_sid }}'.
+          Allowed commands: {{ allowed_commands | join(', ') }}
+        quiet: true
+
+    # Also in --check mode: the dry run needs the script on the host
+    - name: Copy SAP Instances script
+      ansible.builtin.copy:
+        src: "{{ script_src }}"
+        dest: "{{ script_dest }}"
+        owner: root
+        group: root
+        mode: "0750"
+      check_mode: false
+
     - name: Execute SAP Instances script
-      script:
-         cmd: /data/ansible-data/customer-data/scripts/sap_instances.sh {{ command | default('') }} {{ SID | default('all') }}
+      ansible.builtin.command:
+        argv: "{{ [script_dest] + (['--dry-run'] if sap_dry_run | bool else []) + [command, sap_sid] }}"
+      environment: "{{ sap_env }}"
       register: script_output
+      check_mode: false
+      changed_when: command not in status_commands and not (sap_dry_run | bool)
+      failed_when: false
+      async: "{{ run_timeout }}"
+      poll: 15
+
     - name: Display script output
-      debug:
+      ansible.builtin.debug:
         var: script_output.stdout_lines
       when: script_output.stdout_lines is defined
+
+    - name: Display script errors
+      ansible.builtin.debug:
+        var: script_output.stderr_lines
+      when: script_output.stderr_lines | default([]) | length > 0
+
+    - name: Report result
+      ansible.builtin.fail:
+        msg: >-
+          sap_instances.sh {{ command }} {{ sap_sid }} finished with rc={{ script_output.rc | default('n/a') }}
+          {{ script_output.msg | default('') }}
+      when: >-
+        (script_output.rc | default(1) | int) != 0 and
+        (command not in status_commands or fail_on_status | bool)
