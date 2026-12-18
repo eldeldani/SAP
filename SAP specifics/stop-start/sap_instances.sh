@@ -10,7 +10,7 @@
 
 # Script version
 declare -r SCRIPT_NAME="$(basename "$0")"
-declare -r SCRIPT_VERSION="2.5.0"
+declare -r SCRIPT_VERSION="2.5.1"
 declare -r SCRIPT_DATE="2026-12-18"
 # History of changes:
 # 2.0.11 - 2026-10-28 - Hosts with only ASCS or SCS instances were not being stopped or started correctly.
@@ -38,6 +38,7 @@ declare -r SCRIPT_DATE="2026-12-18"
 #                       commands indented under their step, ' OK '/' !! ' results with duration.
 #                       Command output (R3trans, sapcontrol, cleanipc...) only shown on error (VERBOSE=1: always).
 #                       Colours on an interactive terminal only (USE_COLOR=auto|always|never); log file stays plain.
+# 2.5.1  - 2026-12-18 - "No database instances found" -> "No non-HANA databases found" (HANA is handled as an instance).
 
 # ---------------------------------------------------------------------------
 # Configuration (can be overridden with environment variables)
@@ -740,7 +741,7 @@ db_type_friendly_name(){
 
 function_db_type(){
     if (( ! db_systems_found )); then
-        log "No database instances found."
+        log "No non-HANA databases found."
         return 1
     fi
     local db_name="${1^^}" line type
@@ -759,7 +760,7 @@ function_db_type(){
 
 function_db_list(){
     if (( ! db_systems_found )); then
-        log "No database instances found."
+        log "No non-HANA databases found."
         return 0
     fi
     local db
@@ -772,7 +773,7 @@ function_db_list(){
 # Queries every database first, then prints one table (and saphostctrl details for the ones not running).
 function_db_status(){
     if (( ! db_systems_found )); then
-        log "No database instances found."
+        log "No non-HANA databases found."
         return 0
     fi
     local target; target=$(normalize_target "$1")
@@ -875,7 +876,7 @@ db_action(){
 function_db_stop_start(){
     local action=$1 db_name; db_name=$(normalize_target "$2")
     if (( ! db_systems_found )); then
-        log "No database instances found to ${action}."
+        log "No non-HANA databases found to ${action}."
         return 0
     fi
     if [[ "$db_name" != "ALL" ]]; then
@@ -900,7 +901,7 @@ function_db_start(){ function_db_stop_start start "$1"; }
 
 function_db_restart(){
     if (( ! db_systems_found )); then
-        log "No database instances found to restart."
+        log "No non-HANA databases found to restart."
         return 0
     fi
     function_db_stop "$1" || return 1
