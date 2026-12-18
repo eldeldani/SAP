@@ -10,7 +10,7 @@
 
 # Script version
 declare -r SCRIPT_NAME="$(basename "$0")"
-declare -r SCRIPT_VERSION="2.2.0"
+declare -r SCRIPT_VERSION="2.2.1"
 declare -r SCRIPT_DATE="2026-12-18"
 # History of changes:
 # 2.0.11 - 2026-10-28 - Hosts with only ASCS or SCS instances were not being stopped or started correctly.
@@ -25,6 +25,7 @@ declare -r SCRIPT_DATE="2026-12-18"
 # 2.2.0  - 2026-12-18 - Output: every instance shown with its stack and role (ABAP Dialog, JAVA SCS, ...).
 #                       instance_list/instance_status/system_status/db_status print one aligned table
 #                       after all queries, with a summary line, instead of interleaving sapcontrol calls.
+# 2.2.1  - 2026-12-18 - all_stop, all_start and all_restart end with the all_status output.
 
 # ---------------------------------------------------------------------------
 # Configuration (can be overridden with environment variables)
@@ -295,6 +296,7 @@ Combined commands:
     instances and the database with the given SID
   all_restart [<SID>|all|<empty>]
     Restarts all instances -including HANA instances- and non-HANA databases found on the host
+    all_stop, all_start and all_restart end with the all_status output.
   all_status [<SID>|all|<empty>]
     Shows system and database status
 
@@ -988,7 +990,15 @@ case "$command" in
         function_db_type "$arg2"; rc=$? ;;
     all_stop|all_start|all_restart|all_status)
         require_known_sid "$target" $(sap_sids) "${DB_SYSTEMS[@]}"
-        "function_${command}" "$target"; rc=$? ;;
+        "function_${command}" "$target"; rc=$?
+        # Final picture after a stop/start/restart (also after an error). Its exit code is not used:
+        # rc stays the one of the action (after all_stop everything is expected to be stopped).
+        if [[ "$command" != "all_status" ]]; then
+            echo ""
+            log "=== Status after ${command} ${target} ==="
+            function_all_status "$target"
+        fi
+        ;;
     *)
         err "Unknown command '$command'."
         function_display_help
