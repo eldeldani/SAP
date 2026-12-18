@@ -10,7 +10,7 @@
 
 # Script version
 declare -r SCRIPT_NAME="$(basename "$0")"
-declare -r SCRIPT_VERSION="2.5.1"
+declare -r SCRIPT_VERSION="2.5.2"
 declare -r SCRIPT_DATE="2026-12-18"
 # History of changes:
 # 2.0.11 - 2026-10-28 - Hosts with only ASCS or SCS instances were not being stopped or started correctly.
@@ -39,6 +39,8 @@ declare -r SCRIPT_DATE="2026-12-18"
 #                       Command output (R3trans, sapcontrol, cleanipc...) only shown on error (VERBOSE=1: always).
 #                       Colours on an interactive terminal only (USE_COLOR=auto|always|never); log file stays plain.
 # 2.5.1  - 2026-12-18 - "No database instances found" -> "No non-HANA databases found" (HANA is handled as an instance).
+# 2.5.2  - 2026-12-18 - all_stop/all_start/all_restart/all_status skip the database step silently when the host
+#                       has no non-HANA database (no misleading "no database" messages on HANA-only systems).
 
 # ---------------------------------------------------------------------------
 # Configuration (can be overridden with environment variables)
@@ -911,11 +913,22 @@ function_db_restart(){
 # ---------------------------------------------------------------------------
 # Combined commands
 # ---------------------------------------------------------------------------
+# Non-HANA databases of the host (HANA is stopped/started as an SAP instance)
+non_hana_dbs(){
+    local db out=()
+    for db in "${DB_SYSTEMS[@]}"; do
+        [[ "$(function_db_type "$db" 2>/dev/null)" == "hdb" ]] || out+=("$db")
+    done
+    echo "${out[@]}"
+}
+
 function_all_stop(){
     local sid; sid=$(normalize_target "$1")
     if [[ "$sid" == "ALL" ]]; then
         function_system_stop ALL || { err "Error stopping SAP systems."; return 1; }
-        function_db_stop ALL     || { err "Error stopping databases."; return 1; }
+        if [[ -n "$(non_hana_dbs)" ]]; then
+            function_db_stop ALL || { err "Error stopping databases."; return 1; }
+        fi
         return 0
     fi
     if in_list "$sid" $(sap_sids); then
@@ -923,24 +936,22 @@ function_all_stop(){
     else
         log "No SAP instances of $sid on this host."
     fi
-    if in_list "$sid" "${DB_SYSTEMS[@]}"; then
+    if in_list "$sid" $(non_hana_dbs); then
         function_db_stop "$sid" || { err "Error stopping database $sid."; return 1; }
-    else
-        log "No database $sid on this host (HANA databases are handled as instances with their own SID)."
     fi
 }
 
 function_all_start(){
     local sid; sid=$(normalize_target "$1")
     if [[ "$sid" == "ALL" ]]; then
-        function_db_start ALL     || { err "Error starting databases."; return 1; }
+        if [[ -n "$(non_hana_dbs)" ]]; then
+            function_db_start ALL || { err "Error starting databases."; return 1; }
+        fi
         function_system_start ALL || { err "Error starting SAP systems."; return 1; }
         return 0
     fi
-    if in_list "$sid" "${DB_SYSTEMS[@]}"; then
+    if in_list "$sid" $(non_hana_dbs); then
         function_db_start "$sid" || { err "Error starting database $sid."; return 1; }
-    else
-        log "No database $sid on this host (HANA databases are handled as instances with their own SID)."
     fi
     if in_list "$sid" $(sap_sids); then
         function_system_start "$sid" || { err "Error starting SAP system $sid."; return 1; }
@@ -961,7 +972,7 @@ function_all_status(){
     if [[ "$sid" == "ALL" ]] || in_list "$sid" $(sap_sids); then
         function_system_status "$sid" || status_rc=1
     fi
-    if [[ "$sid" == "ALL" ]] || in_list "$sid" "${DB_SYSTEMS[@]}"; then
+    if [[ "$sid" == "ALL" && -n "$(non_hana_dbs)" ]] || in_list "$sid" $(non_hana_dbs); then
         function_db_status "$sid" || status_rc=1
     fi
     return $status_rc
