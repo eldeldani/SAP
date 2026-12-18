@@ -10,8 +10,8 @@
 
 # Script version
 declare -r SCRIPT_NAME="$(basename "$0")"
-declare -r SCRIPT_VERSION="2.1.0"
-declare -r SCRIPT_DATE="2026-11-29"
+declare -r SCRIPT_VERSION="2.2.0"
+declare -r SCRIPT_DATE="2026-12-18"
 # History of changes:
 # 2.0.11 - 2026-10-28 - Hosts with only ASCS or SCS instances were not being stopped or started correctly.
 # 2.0.12 - 2026-10-28 - Added better message when no sap instances or databases are found.
@@ -22,6 +22,9 @@ declare -r SCRIPT_DATE="2026-11-29"
 #                       'No SAP instances' never detected, SID case/validation, wrong instances in log messages.
 #                       New: --dry-run / TESTEXEC=1, lock against parallel runs, sapstartsrv auto-start,
 #                       HA cluster warning, log in /var/log with rotation, root check.
+# 2.2.0  - 2026-12-18 - Output: every instance shown with its stack and role (ABAP Dialog, JAVA SCS, ...).
+#                       instance_list/instance_status/system_status/db_status print one aligned table
+#                       after all queries, with a summary line, instead of interleaving sapcontrol calls.
 
 # ---------------------------------------------------------------------------
 # Configuration (can be overridden with environment variables)
@@ -78,23 +81,68 @@ normalize_target(){
     echo "$t"
 }
 
-# Human readable instance label: SID --> PROF_TYPENR_HOST
-inst_label(){
-    local n=$1
-    echo "${I_SID[n]} --> ${I_PROF[n]}_${I_TYPE[n]}${I_NR[n]}_${I_HOST[n]}"
-}
-
+# Stack and role of an instance type
 function_instance_type(){
     case $1 in
-        D)       echo "Dialog (D)" ;;
-        DVEBMGS) echo "Dialog Central (DVEBMGS)" ;;
-        ASCS)    echo "ABAP Central Services (ASCS)" ;;
-        SCS)     echo "JAVA Central Services (SCS)" ;;
-        J)       echo "JAVA (J)" ;;
+        D)       echo "ABAP Dialog" ;;
+        DVEBMGS) echo "ABAP Central Instance" ;;
+        ASCS)    echo "ABAP ASCS" ;;
+        SCS)     echo "JAVA SCS" ;;
+        J)       echo "JAVA Server" ;;
         C)       echo "Content Server" ;;
-        SMDA)    echo "Solution Manager Diagnostics (SMDA)" ;;
-        HDB)     echo "HANA Database (HDB)" ;;
+        SMDA)    echo "Diagnostics Agent" ;;
+        HDB)     echo "HANA Database" ;;
         *)       echo "Unknown" ;;
+    esac
+}
+
+# Instance name as in the profile, e.g. D01, ASCS00
+inst_name(){ echo "${I_TYPE[$1]}${I_NR[$1]}"; }
+
+# Human readable instance label for log lines: PRD ABAP Dialog D01 (vhprdpas)
+inst_label(){
+    local n=$1
+    echo "${I_SID[n]} $(function_instance_type "${I_TYPE[n]}") $(inst_name "$n") (${I_HOST[n]})"
+}
+
+# Aligns tab separated lines from stdin into columns; the first line is the header
+print_table(){
+    awk -F'\t' '
+        { for (i = 1; i <= NF; i++) { cell[NR, i] = $i; if (length($i) > w[i]) w[i] = length($i) }
+          if (NF > nf) nf = NF; rows = NR }
+        END {
+            for (r = 1; r <= rows; r++) {
+                line = ""
+                for (i = 1; i <= nf; i++) line = line sprintf("%-" (w[i] + 2) "s", cell[r, i])
+                sub(/ +$/, "", line); print "  " line
+                if (r == 1) { total = 2 * (nf - 1); for (i = 1; i <= nf; i++) total += w[i]
+                              sep = ""; for (k = 1; k <= total; k++) sep = sep "-"; print "  " sep }
+            }
+        }'
+}
+
+# Indexes of the instances of a target (ALL or SID), regular instances first, SMDA last.
+# $2 = 1 to include SMDA (Diagnostics Agent) instances
+target_instances(){
+    local target=$1 with_smda=${2:-1} n pass out=()
+    for pass in main daa; do
+        [[ "$pass" == "daa" ]] && (( ! with_smda )) && continue
+        for (( n=0; n<${#I_SID[@]}; n++ )); do
+            [[ "$pass" == "main" && "${I_TYPE[n]}" == "SMDA" ]] && continue
+            [[ "$pass" == "daa"  && "${I_TYPE[n]}" != "SMDA" ]] && continue
+            [[ "$target" == "ALL" || "${I_SID[n]}" == "$target" ]] && out+=("$n")
+        done
+    done
+    echo "${out[@]}"
+}
+
+# GetProcessList exit code -> status text
+status_text(){
+    case $1 in
+        3)   echo "RUNNING" ;;
+        4)   echo "STOPPED" ;;
+        0|2) echo "PARTIALLY RUNNING" ;;
+        *)   echo "UNKNOWN (sapstartsrv down)" ;;
     esac
 }
 
@@ -353,8 +401,7 @@ function_cleanipc(){
 instance_action(){
     local action=$1 n=$2
     local sid="${I_SID[n]}" nr="${I_NR[n]}" type="${I_TYPE[n]}"
-    local desc verb fn
-    desc=$(function_instance_type "$type")
+    local verb fn
     if [[ "$action" == "stop" ]]; then
         verb="Stopping"; fn="StopWait ${SAPCONTROL_TIMEOUT} ${SAPCONTROL_DELAY}"
     else
@@ -363,12 +410,12 @@ instance_action(){
     ensure_sapstartsrv "$n" || return 1
     check_ha "$n" || return 1
     if [[ "$action" == "start" && ( "$type" == "D" || "$type" == "DVEBMGS" ) ]]; then
-        log "Checking DB connectivity for ${desc} ==> $(inst_label "$n")"
+        log "Checking DB connectivity before starting $(inst_label "$n")"
         check_db_connectivity "$sid" || return 1
     fi
-    log "${verb} ${desc} ==> $(inst_label "$n")"
+    log "${verb} $(inst_label "$n")"
     if ! run_sidadm "$sid" "sapcontrol -nr ${nr} -function ${fn}"; then
-        err "${verb} ${desc} failed: $(inst_label "$n")"
+        err "${verb} failed: $(inst_label "$n")"
         return 1
     fi
     [[ "$action" == "stop" ]] && function_cleanipc "$sid" "$nr"
@@ -397,15 +444,42 @@ function_instance_list(){
         log "No SAP instances found."
         return 0
     fi
-    local n pass
-    # Same order as before: regular instances first, then SMDA (DAA) instances
-    for pass in main daa; do
-        for (( n=0; n<${#I_SID[@]}; n++ )); do
-            [[ "$pass" == "main" && "${I_TYPE[n]}" == "SMDA" ]] && continue
-            [[ "$pass" == "daa"  && "${I_TYPE[n]}" != "SMDA" ]] && continue
-            [[ "$target" == "ALL" || "${I_SID[n]}" == "$target" ]] && log "$(inst_label "$n")"
+    local n idx; idx=$(target_instances "$target")
+    log "=== SAP instances on $(hostname) ==="
+    {
+        printf 'SID\tTYPE\tINSTANCE\tHOST\tPROFILE\n'
+        for n in $idx; do
+            printf '%s\t%s\t%s\t%s\t%s\n' "${I_SID[n]}" "$(function_instance_type "${I_TYPE[n]}")" \
+                "$(inst_name "$n")" "${I_HOST[n]}" "${I_PROF[n]}_$(inst_name "$n")_${I_HOST[n]}"
         done
+    } | print_table
+    log "$(wc -w <<<"$idx") instance(s)"
+}
+
+# One status block: queries every instance first, then prints the table and a summary.
+# $1 = target, $2 = 1 to include SMDA, $3 = block title
+status_block(){
+    local target=$1 with_smda=$2 title=$3 n rc idx
+    local -A st=()
+    local -i running=0 stopped=0 partial=0 unknown=0
+    idx=$(target_instances "$target" "$with_smda")
+    [[ -z "$idx" ]] && return 0
+    log "Querying $(wc -w <<<"$idx") instance(s) with 'sapcontrol -function GetProcessList'..."
+    for n in $idx; do
+        instance_rc "$n"; rc=$?
+        st[$n]=$rc
+        case $rc in 3) running+=1 ;; 4) stopped+=1 ;; 0|2) partial+=1 ;; *) unknown+=1 ;; esac
     done
+    log "=== ${title} ==="
+    {
+        printf 'SID\tTYPE\tINSTANCE\tHOST\tSTATUS\n'
+        for n in $idx; do
+            printf '%s\t%s\t%s\t%s\t%s\n' "${I_SID[n]}" "$(function_instance_type "${I_TYPE[n]}")" \
+                "$(inst_name "$n")" "${I_HOST[n]}" "$(status_text "${st[$n]}")"
+        done
+    } | print_table
+    log "Summary: ${running} running, ${stopped} stopped, ${partial} partially running, ${unknown} unknown"
+    (( stopped + partial + unknown == 0 ))
 }
 
 function_instance_status(){
@@ -414,24 +488,11 @@ function_instance_status(){
         log "No SAP instances found."
         return 0
     fi
-    local n rc status_rc=0 found=0
-    for (( n=0; n<${#I_SID[@]}; n++ )); do
-        [[ "$target" == "ALL" || "${I_SID[n]}" == "$target" ]] || continue
-        found=1
-        log "Command: su - ${I_SID[n],,}adm -c \"sapcontrol -nr ${I_NR[n]} -function GetProcessList\""
-        instance_rc "$n"; rc=$?
-        case $rc in
-            3)   echo "RUNNING - $(inst_label "$n")" ;;
-            4)   echo "STOPPED - $(inst_label "$n")"; status_rc=1 ;;
-            0|2) echo "PARTIALLY RUNNING - $(inst_label "$n")"; status_rc=1 ;;
-            *)   echo "UNKNOWN (sapstartsrv not reachable, rc=${rc}) - $(inst_label "$n")"; status_rc=1 ;;
-        esac
-    done
-    if (( ! found )); then
+    if [[ -z "$(target_instances "$target")" ]]; then
         err "Instance SID '${target}' not found"
         return 1
     fi
-    return $status_rc
+    status_block "$target" 1 "SAP instance status on $(hostname)"
 }
 
 function_instance_status_det(){
@@ -440,22 +501,19 @@ function_instance_status_det(){
         log "No SAP instances found."
         return 0
     fi
-    local n status_rc=0 found=0
-    for (( n=0; n<${#I_SID[@]}; n++ )); do
-        [[ "$target" == "ALL" || "${I_SID[n]}" == "$target" ]] || continue
-        found=1
-        echo "$(inst_label "$n")"
-        echo "Instance Type: ${I_TYPE[n]} - $(function_instance_type "${I_TYPE[n]}")"
-        log "Command: su - ${I_SID[n],,}adm -c \"sapcontrol -nr ${I_NR[n]} -function GetProcessList\""
-        query_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function GetProcessList"
-        (( $? == 3 )) || status_rc=1
-        echo "====================================================="
-    done
-    if (( ! found )); then
+    local n idx; idx=$(target_instances "$target")
+    if [[ -z "$idx" ]]; then
         err "Instance SID '${target}' not found"
         return 1
     fi
-    return $status_rc
+    for n in $idx; do
+        echo "====================================================="
+        log "$(inst_label "$n")"
+        log "Command: su - ${I_SID[n],,}adm -c \"sapcontrol -nr ${I_NR[n]} -function GetProcessList\""
+        query_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function GetProcessList"
+    done
+    echo "====================================================="
+    status_block "$target" 1 "SAP instance status on $(hostname)"
 }
 
 function_instance_version(){
@@ -464,30 +522,30 @@ function_instance_version(){
         log "No SAP instances found."
         return 0
     fi
-    local n found=0
-    for (( n=0; n<${#I_SID[@]}; n++ )); do
-        [[ "$target" == "ALL" || "${I_SID[n]}" == "$target" ]] || continue
-        found=1
-        echo "$(inst_label "$n")"
-        log "Command: su - ${I_SID[n],,}adm -c \"sapcontrol -nr ${I_NR[n]} -function GetVersionInfo\""
-        query_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function GetVersionInfo"
-        echo "=================================="
-    done
-    if (( ! found )); then
+    local n idx; idx=$(target_instances "$target")
+    if [[ -z "$idx" ]]; then
         err "Instance ${target} not found"
         return 1
     fi
+    for n in $idx; do
+        echo "=================================="
+        log "$(inst_label "$n")"
+        log "Command: su - ${I_SID[n],,}adm -c \"sapcontrol -nr ${I_NR[n]} -function GetVersionInfo\""
+        query_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function GetVersionInfo"
+    done
+    echo "=================================="
 }
 
+# Status of the SAP systems (Diagnostics Agents excluded, as before)
 function_system_status(){
     local target; target=$(normalize_target "$1")
-    local sid status_rc=0 sids
-    if [[ "$target" == "ALL" ]]; then sids=$(sap_sids); else sids="$target"; fi
-    for sid in $sids; do
-        log "=== Checking status for SAP system: $sid"
-        function_instance_status "$sid" || status_rc=1
-    done
-    return $status_rc
+    if (( ! sap_systems_found )); then
+        log "No SAP Systems found."
+        return 0
+    fi
+    local title="SAP system status on $(hostname)"
+    [[ "$target" != "ALL" ]] && title="SAP system ${target} status on $(hostname)"
+    status_block "$target" 0 "$title"
 }
 
 function_system_stop(){
@@ -609,37 +667,49 @@ function_db_list(){
     done
 }
 
-# Exit code 1 if the database is not running or the status can not be read
+# Exit code 1 if a database is not running or its status can not be read.
+# Queries every database first, then prints one table (and saphostctrl details for the ones not running).
 function_db_status(){
     if (( ! db_systems_found )); then
         log "No database instances found."
         return 0
     fi
-    local db_name; db_name=$(normalize_target "$1")
-    if [[ "$db_name" == "ALL" ]]; then
-        local db status_rc=0
-        for db in "${DB_SYSTEMS[@]}"; do
-            function_db_status "$db" || status_rc=1
-        done
-        return $status_rc
-    fi
-    local db_type out rc
-    echo "=== Checking status for database: $db_name"
-    if ! db_type=$(function_db_type "$db_name"); then
-        echo "$db_type"
-        err "Unable to determine database type for $db_name"
-        return 1
-    fi
-    log "Command: ${SAPHOSTCTRL} -function GetDatabaseStatus -dbname $db_name -dbtype $db_type"
-    out=$("$SAPHOSTCTRL" -function GetDatabaseStatus -dbname "$db_name" -dbtype "$db_type" 2>&1); rc=$?
-    log "Database Type: $(db_type_friendly_name "$db_type")"
-    echo "$out - $db_name"
-    if (( rc != 0 )); then
-        err "Error executing GetDatabaseStatus for $db_name (rc=$rc)"
-        return 1
-    fi
-    grep -qiE 'Database Status:[[:space:]]*Running' <<<"$out" || return 1
-    return 0
+    local target; target=$(normalize_target "$1")
+    local dbs=() db db_type out rc status status_rc=0
+    local -A d_type=() d_status=() d_detail=()
+    local -i running=0 other=0
+    if [[ "$target" == "ALL" ]]; then dbs=("${DB_SYSTEMS[@]}"); else dbs=("$target"); fi
+    log "Querying ${#dbs[@]} database(s) with 'saphostctrl -function GetDatabaseStatus'..."
+    for db in "${dbs[@]}"; do
+        if ! db_type=$(function_db_type "$db"); then
+            d_type[$db]="?"; d_status[$db]="UNKNOWN (type not found)"; d_detail[$db]="$db_type"
+            other+=1; continue
+        fi
+        d_type[$db]=$(db_type_friendly_name "$db_type")
+        out=$("$SAPHOSTCTRL" -function GetDatabaseStatus -dbname "$db" -dbtype "$db_type" 2>&1); rc=$?
+        status=$(grep -m1 -iE 'Database Status:' <<<"$out" | sed -E 's/.*Database Status:[[:space:]]*//I; s/[[:space:]]*$//')
+        if (( rc != 0 )); then
+            d_status[$db]="UNKNOWN (saphostctrl rc=$rc)"; d_detail[$db]="$out"; other+=1
+        elif [[ "${status,,}" == "running" ]]; then
+            d_status[$db]="RUNNING"; running+=1
+        else
+            d_status[$db]="${status^^}"; [[ -z "$status" ]] && d_status[$db]="UNKNOWN"
+            d_detail[$db]="$out"; other+=1
+        fi
+    done
+    log "=== Database status on $(hostname) ==="
+    {
+        printf 'DATABASE\tTYPE\tSTATUS\n'
+        for db in "${dbs[@]}"; do printf '%s\t%s\t%s\n' "$db" "${d_type[$db]}" "${d_status[$db]}"; done
+    } | print_table
+    for db in "${dbs[@]}"; do
+        [[ -n "${d_detail[$db]}" ]] || continue
+        log "Details for ${db}:"
+        sed 's/^/    /' <<<"${d_detail[$db]}"
+    done
+    log "Summary: ${running} running, ${other} not running or unknown"
+    (( other == 0 )) || status_rc=1
+    return $status_rc
 }
 
 function_oracle_listener(){
