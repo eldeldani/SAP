@@ -10,7 +10,7 @@
 
 # Script version
 declare -r SCRIPT_NAME="$(basename "$0")"
-declare -r SCRIPT_VERSION="2.3.1"
+declare -r SCRIPT_VERSION="2.4.0"
 declare -r SCRIPT_DATE="2026-12-18"
 # History of changes:
 # 2.0.11 - 2026-10-28 - Hosts with only ASCS or SCS instances were not being stopped or started correctly.
@@ -30,6 +30,8 @@ declare -r SCRIPT_DATE="2026-12-18"
 #                       'all' (stopped first, started last). New instance_stop/instance_start/instance_restart
 #                       <SID> <SN> for a single instance, followed by its status.
 # 2.3.1  - 2026-12-18 - system_stop, system_start and system_restart end with the status of the system(s).
+# 2.4.0  - 2026-12-18 - Final status check after instance_*, system_* and all_* stop/start/restart: rc=1 if
+#                       anything is not STOPPED (after a stop) or not RUNNING (after a start/restart).
 
 # ---------------------------------------------------------------------------
 # Configuration (can be overridden with environment variables)
@@ -60,6 +62,8 @@ declare -a DB_SYSTEMS=()
 declare DB_LIST_RAW=""
 declare -i sap_instances_found=0 sap_systems_found=0 db_systems_found=0
 declare -A DB_CONNECTIVITY_OK=()
+# Counters of the status tables printed (instances and databases), used by the final status check
+declare -i STAT_RUNNING=0 STAT_STOPPED=0 STAT_OTHER=0
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -309,6 +313,8 @@ Combined commands:
   all_restart [<SID>|all|<empty>]
     Restarts all instances -including HANA instances- and non-HANA databases found on the host
     all_stop, all_start and all_restart end with the all_status output.
+    After any stop/start/restart (instance_*, system_*, all_*) a final check sets rc=1 if anything is not
+    STOPPED (after a stop) or not RUNNING (after a start/restart).
   all_status [<SID>|all|<empty>]
     Shows system and database status
 
@@ -498,6 +504,7 @@ status_block_idx(){
         done
     } | print_table
     log "Summary: ${running} running, ${stopped} stopped, ${partial} partially running, ${unknown} unknown"
+    STAT_RUNNING+=running; STAT_STOPPED+=stopped; STAT_OTHER+=partial+unknown
     (( stopped + partial + unknown == 0 ))
 }
 
@@ -729,7 +736,7 @@ function_db_status(){
     local target; target=$(normalize_target "$1")
     local dbs=() db db_type out rc status status_rc=0
     local -A d_type=() d_status=() d_detail=()
-    local -i running=0 other=0
+    local -i running=0 other=0 db_stopped=0
     if [[ "$target" == "ALL" ]]; then dbs=("${DB_SYSTEMS[@]}"); else dbs=("$target"); fi
     log "Querying ${#dbs[@]} database(s) with 'saphostctrl -function GetDatabaseStatus'..."
     for db in "${dbs[@]}"; do
@@ -747,6 +754,7 @@ function_db_status(){
         else
             d_status[$db]="${status^^}"; [[ -z "$status" ]] && d_status[$db]="UNKNOWN"
             d_detail[$db]="$out"; other+=1
+            [[ "${status,,}" == "stopped" ]] && db_stopped+=1
         fi
     done
     log "=== Database status on $(hostname) ==="
@@ -760,6 +768,7 @@ function_db_status(){
         sed 's/^/    /' <<<"${d_detail[$db]}"
     done
     log "Summary: ${running} running, ${other} not running or unknown"
+    STAT_RUNNING+=running; STAT_STOPPED+=db_stopped; STAT_OTHER+=other-db_stopped
     (( other == 0 )) || status_rc=1
     return $status_rc
 }
@@ -960,6 +969,23 @@ require_option(){
     fi
 }
 
+# Checks the status tables printed since the counters were reset.
+# $1 = command: *_stop expects everything STOPPED, start/restart expects everything RUNNING.
+final_status_check(){
+    local expected="RUNNING" bad
+    [[ "$1" == *_stop ]] && expected="STOPPED"
+    if (( testexec )); then
+        log "[TEST MODE] Final status check skipped (nothing was changed)."
+        return 0
+    fi
+    if [[ "$expected" == "STOPPED" ]]; then bad=$(( STAT_RUNNING + STAT_OTHER )); else bad=$(( STAT_STOPPED + STAT_OTHER )); fi
+    if (( bad > 0 )); then
+        err "Final status check failed: ${bad} instance(s)/database(s) not ${expected}"
+        return 1
+    fi
+    log "Final status check OK: everything ${expected}"
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -1035,10 +1061,12 @@ case "$command" in
         require_known_sid "$target" $(sap_sids)
         nr=$(printf '%02d' "$((10#$arg3))")
         function_instance_action "${command#instance_}" "$target" "$nr"; rc=$?
-        # Final status of the instance (also after an error). rc stays the one of the action.
+        # Final status of the instance (also after an error) and check of the expected state
         if n=$(find_instance "$target" "$nr"); then
             echo ""
+            STAT_RUNNING=0; STAT_STOPPED=0; STAT_OTHER=0
             status_block_idx "$n" "Status after ${command} ${target} ${nr}"
+            final_status_check "$command" || rc=1
         fi
         ;;
     system_status)
@@ -1048,9 +1076,11 @@ case "$command" in
         require_option "$arg2" "$command"
         require_known_sid "$target" $(sap_sids)
         "function_${command}" "$target"; rc=$?
-        # Final status of the system(s) (also after an error). rc stays the one of the action.
+        # Final status of the system(s) (also after an error) and check of the expected state
         echo ""
+        STAT_RUNNING=0; STAT_STOPPED=0; STAT_OTHER=0
         status_block "$target" 1 "Status after ${command} ${target}"
+        final_status_check "$command" || rc=1
         ;;
     db_list)
         function_db_list; rc=$? ;;
@@ -1065,12 +1095,13 @@ case "$command" in
     all_stop|all_start|all_restart|all_status)
         require_known_sid "$target" $(sap_sids) "${DB_SYSTEMS[@]}"
         "function_${command}" "$target"; rc=$?
-        # Final picture after a stop/start/restart (also after an error). Its exit code is not used:
-        # rc stays the one of the action (after all_stop everything is expected to be stopped).
+        # Final status after a stop/start/restart (also after an error) and check of the expected state
         if [[ "$command" != "all_status" ]]; then
             echo ""
             log "=== Status after ${command} ${target} ==="
+            STAT_RUNNING=0; STAT_STOPPED=0; STAT_OTHER=0
             function_all_status "$target"
+            final_status_check "$command" || rc=1
         fi
         ;;
     *)
