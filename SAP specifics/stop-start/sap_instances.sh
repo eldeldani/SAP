@@ -10,7 +10,7 @@
 
 # Script version
 declare -r SCRIPT_NAME="$(basename "$0")"
-declare -r SCRIPT_VERSION="2.4.0"
+declare -r SCRIPT_VERSION="2.4.1"
 declare -r SCRIPT_DATE="2026-12-18"
 # History of changes:
 # 2.0.11 - 2026-10-28 - Hosts with only ASCS or SCS instances were not being stopped or started correctly.
@@ -32,6 +32,8 @@ declare -r SCRIPT_DATE="2026-12-18"
 # 2.3.1  - 2026-12-18 - system_stop, system_start and system_restart end with the status of the system(s).
 # 2.4.0  - 2026-12-18 - Final status check after instance_*, system_* and all_* stop/start/restart: rc=1 if
 #                       anything is not STOPPED (after a stop) or not RUNNING (after a start/restart).
+# 2.4.1  - 2026-12-18 - Test mode: one banner at the start and one at the end instead of a
+#                       "[TEST MODE] Not executed" line after every command.
 
 # ---------------------------------------------------------------------------
 # Configuration (can be overridden with environment variables)
@@ -160,7 +162,6 @@ run_sidadm(){
     local user="${1,,}adm" cmd="$2"
     log "Command: su - ${user} -c \"${cmd}\""
     if (( testexec )); then
-        log "[TEST MODE] Not executed"
         return 0
     fi
     su - "$user" -c "$cmd"
@@ -176,7 +177,6 @@ query_sidadm(){
 run_hostctrl(){
     log "Command: ${SAPHOSTCTRL} $*"
     if (( testexec )); then
-        log "[TEST MODE] Not executed"
         return 0
     fi
     "$SAPHOSTCTRL" "$@"
@@ -795,7 +795,6 @@ function_oracle_listener(){
     local cmd="lsnrctl ${ACTION/check/status} ${LISTENER_NAME}"
     log "Command: su - ${ORA_USER} -c \"${cmd}\""
     if [[ "$ACTION" != "check" ]] && (( testexec )); then
-        log "[TEST MODE] Not executed"
         return 0
     fi
     su - "$ORA_USER" -c "$cmd"
@@ -975,7 +974,7 @@ final_status_check(){
     local expected="RUNNING" bad
     [[ "$1" == *_stop ]] && expected="STOPPED"
     if (( testexec )); then
-        log "[TEST MODE] Final status check skipped (nothing was changed)."
+        log "Final status check skipped (test mode)."
         return 0
     fi
     if [[ "$expected" == "STOPPED" ]]; then bad=$(( STAT_RUNNING + STAT_OTHER )); else bad=$(( STAT_STOPPED + STAT_OTHER )); fi
@@ -984,6 +983,18 @@ final_status_check(){
         return 1
     fi
     log "Final status check OK: everything ${expected}"
+}
+
+# Very visible test mode banner. $1 = start|end
+test_mode_banner(){
+    local line="##########################################################################"
+    echo "$line"
+    if [[ "$1" == "start" ]]; then
+        printf '####  %-64s####\n' "TEST MODE (--dry-run)" "Commands are only printed: nothing will be stopped or started."
+    else
+        printf '####  %-64s####\n' "END OF TEST MODE RUN" "NOTHING WAS EXECUTED: no instance or database was touched."
+    fi
+    echo "$line"
 }
 
 # ---------------------------------------------------------------------------
@@ -1012,10 +1023,11 @@ if (( EUID != 0 )); then
     exit 1
 fi
 
+log "--> NEW EXECUTION <--"
 if (( testexec )); then
-    log "--> NEW EXECUTION IN TEST MODE !!<--"
-else
-    log "--> NEW EXECUTION <--"
+    test_mode_banner start
+    # Also printed when the script exits early (e.g. invalid SID)
+    trap 'test_mode_banner end' EXIT
 fi
 log "$(function_script_version)"
 log "Script called with command: $command and option: $arg2${arg3:+ $arg3}"
