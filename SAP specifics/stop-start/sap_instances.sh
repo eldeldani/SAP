@@ -10,7 +10,7 @@
 
 # Script version
 declare -r SCRIPT_NAME="$(basename "$0")"
-declare -r SCRIPT_VERSION="2.3.0"
+declare -r SCRIPT_VERSION="2.3.1"
 declare -r SCRIPT_DATE="2026-12-18"
 # History of changes:
 # 2.0.11 - 2026-10-28 - Hosts with only ASCS or SCS instances were not being stopped or started correctly.
@@ -29,6 +29,7 @@ declare -r SCRIPT_DATE="2026-12-18"
 # 2.3.0  - 2026-12-18 - Diagnostics Agents (SMDA, e.g. DAA) handled as SAP systems: system_* commands and
 #                       'all' (stopped first, started last). New instance_stop/instance_start/instance_restart
 #                       <SID> <SN> for a single instance, followed by its status.
+# 2.3.1  - 2026-12-18 - system_stop, system_start and system_restart end with the status of the system(s).
 
 # ---------------------------------------------------------------------------
 # Configuration (can be overridden with environment variables)
@@ -282,6 +283,7 @@ SAP instance commands:
     successful R3trans -d), JAVA (SCS, J), Content Server, Diagnostics Agent (SMDA).
   system_restart <SID|all>
     Restarts SAP systems found on the host without the database.
+    system_stop, system_start and system_restart end with the status of the system(s).
 
 Database commands:
   db_list
@@ -1045,7 +1047,11 @@ case "$command" in
     system_stop|system_start|system_restart)
         require_option "$arg2" "$command"
         require_known_sid "$target" $(sap_sids)
-        "function_${command}" "$target"; rc=$? ;;
+        "function_${command}" "$target"; rc=$?
+        # Final status of the system(s) (also after an error). rc stays the one of the action.
+        echo ""
+        status_block "$target" 1 "Status after ${command} ${target}"
+        ;;
     db_list)
         function_db_list; rc=$? ;;
     db_status)
