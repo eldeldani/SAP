@@ -6,7 +6,6 @@
 #   ansible-playbook -i <inventory> sap_instances.yml -e "target_hosts=TYSV096* command=system_stop SID=PRD dry_run=true"
 #   ansible-playbook -i <inventory> sap_instances.yml -e "target_hosts=TYSV096* command=all_stop SID=all" --check   (= dry_run)
 #   ansible-playbook -i <inventory> sap_instances.yml -e "target_hosts=TYSV096* command=instance_restart SID=PRD SN=01"
-#   ansible-playbook -i <inventory> sap_instances.yml -e "target_hosts=TYSV096* command=all_status sap_color_output=true"
 #
 # Variables:
 #   target_hosts    (required) host pattern
@@ -17,9 +16,6 @@
 #   fail_on_status  true -> status commands fail when something is not running. Default: false
 #   sap_env         extra environment for the script, e.g. -e '{"sap_env": {"HA_ABORT": "1"}}'
 #   run_timeout     max seconds for the script (async). Default: 7200
-#   sap_color_output  true -> output shown as on the host, with colours, by the callback plugin
-#                     callback_plugins/sap_instances_output.py (keep that directory next to this
-#                     playbook). Default: false (output shown by the debug task, without colours)
 - name: Deploy and execute SAP Instances script
   hosts: "{{ target_hosts }}"
   become: true
@@ -32,7 +28,6 @@
     fail_on_status: false
     sap_env: {}
     run_timeout: 7200
-    sap_color_output: false
     script_src: /data/ansible-data/customer-data/scripts/sap_instances.sh
     script_dest: /usr/local/sbin/sap_instances.sh
     allowed_commands:
@@ -103,7 +98,7 @@
     - name: Execute SAP Instances script
       ansible.builtin.command:
         argv: "{{ [script_dest] + (['--dry-run'] if sap_dry_run | bool else []) + [command, sap_sid] + ([sap_sn] if command in sn_commands else []) }}"
-      environment: "{{ sap_env | combine({'USE_COLOR': 'always'} if sap_color_output | bool else {}) }}"
+      environment: "{{ sap_env }}"
       register: script_output
       check_mode: false
       changed_when: command not in status_commands and not (sap_dry_run | bool)
@@ -114,14 +109,7 @@
     - name: Display script output
       ansible.builtin.debug:
         var: script_output.stdout_lines
-      when: script_output.stdout_lines is defined and not (sap_color_output | bool)
-
-    - name: Display script output (colours)
-      ansible.builtin.debug:
-        msg: >-
-          Output printed above by the sap_instances_output callback. If it is missing, copy the
-          callback_plugins directory next to this playbook or run with sap_color_output=false.
-      when: sap_color_output | bool
+      when: script_output.stdout_lines is defined
 
     - name: Display script errors
       ansible.builtin.debug:
