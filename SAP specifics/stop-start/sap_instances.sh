@@ -10,7 +10,7 @@
 
 # Script version
 declare -r SCRIPT_NAME="$(basename "$0")"
-declare -r SCRIPT_VERSION="2.2.1"
+declare -r SCRIPT_VERSION="2.3.0"
 declare -r SCRIPT_DATE="2026-12-18"
 # History of changes:
 # 2.0.11 - 2026-10-28 - Hosts with only ASCS or SCS instances were not being stopped or started correctly.
@@ -26,6 +26,9 @@ declare -r SCRIPT_DATE="2026-12-18"
 #                       instance_list/instance_status/system_status/db_status print one aligned table
 #                       after all queries, with a summary line, instead of interleaving sapcontrol calls.
 # 2.2.1  - 2026-12-18 - all_stop, all_start and all_restart end with the all_status output.
+# 2.3.0  - 2026-12-18 - Diagnostics Agents (SMDA, e.g. DAA) handled as SAP systems: system_* commands and
+#                       'all' (stopped first, started last). New instance_stop/instance_start/instance_restart
+#                       <SID> <SN> for a single instance, followed by its status.
 
 # ---------------------------------------------------------------------------
 # Configuration (can be overridden with environment variables)
@@ -186,7 +189,7 @@ systems_with_types(){
 }
 
 # All SIDs (file order), with or without SMDA
-sap_sids(){ systems_with_types D DVEBMGS ASCS SCS J C HDB; }
+sap_sids(){ systems_with_types D DVEBMGS ASCS SCS J C HDB SMDA; }
 all_instance_sids(){ systems_with_types D DVEBMGS ASCS SCS J C HDB SMDA; }
 
 # ---------------------------------------------------------------------------
@@ -208,7 +211,7 @@ function_find_sap_instances(){
             I_NR+=("${BASH_REMATCH[4]}")
             I_HOST+=("${BASH_REMATCH[5]}")
             sap_instances_found=1
-            [[ "${BASH_REMATCH[3]}" != "SMDA" ]] && sap_systems_found=1
+            sap_systems_found=1
         fi
     done < "$SAPSERVICES_FILE"
     (( sap_instances_found )) || return 1
@@ -262,14 +265,21 @@ SAP instance commands:
     Shows the detailed process list of SAP instances
   instance_version [<SID>|all|<empty>]
     Shows the version of SAP instances found on the host for the given SID or all instances
+  instance_stop <SID> <SN>
+    Stops a single instance, e.g. instance_stop PRD 01. Ends with the status of the instance.
+  instance_start <SID> <SN>
+    Starts a single instance (ABAP application servers wait for R3trans -d first)
+  instance_restart <SID> <SN>
+    Stops and starts a single instance
   system_status [<SID>|all|<empty>]
     Shows the status of the SAP systems (all instances of each SID)
   system_stop <SID|all>
     Stops SAP systems found on the host without the database. HANA instances found in sapservices are
-    stopped as part of the system stop. Order: JAVA (J, SCS), ABAP (D, DVEBMGS, ASCS), Content Server, HDB.
+    stopped as part of the system stop. Order: Diagnostics Agent (SMDA), JAVA (J, SCS), ABAP (D, DVEBMGS, ASCS),
+    Content Server, HDB.
   system_start <SID|all>
     Starts SAP systems found on the host without the database. Order: HDB, ABAP (ASCS, DVEBMGS, D after a
-    successful R3trans -d), JAVA (SCS, J), Content Server.
+    successful R3trans -d), JAVA (SCS, J), Content Server, Diagnostics Agent (SMDA).
   system_restart <SID|all>
     Restarts SAP systems found on the host without the database.
 
@@ -312,6 +322,7 @@ Examples:
     ${0} instance_status <SID>
     ${0} --dry-run system_stop all
     ${0} system_restart <SID>
+    ${0} instance_restart <SID> <SN>
     ${0} db_status
     ${0} db_stop <DBNAME>
     ${0} all_stop all
@@ -461,10 +472,14 @@ function_instance_list(){
 # One status block: queries every instance first, then prints the table and a summary.
 # $1 = target, $2 = 1 to include SMDA, $3 = block title
 status_block(){
-    local target=$1 with_smda=$2 title=$3 n rc idx
+    status_block_idx "$(target_instances "$1" "$2")" "$3"
+}
+
+# Same for an explicit list of instance indexes. $1 = indexes, $2 = block title
+status_block_idx(){
+    local idx=$1 title=$2 n rc
     local -A st=()
     local -i running=0 stopped=0 partial=0 unknown=0
-    idx=$(target_instances "$target" "$with_smda")
     [[ -z "$idx" ]] && return 0
     log "Querying $(wc -w <<<"$idx") instance(s) with 'sapcontrol -function GetProcessList'..."
     for n in $idx; do
@@ -538,7 +553,7 @@ function_instance_version(){
     echo "=================================="
 }
 
-# Status of the SAP systems (Diagnostics Agents excluded, as before)
+# Status of the SAP systems (Diagnostics Agents included)
 function_system_status(){
     local target; target=$(normalize_target "$1")
     if (( ! sap_systems_found )); then
@@ -547,7 +562,32 @@ function_system_status(){
     fi
     local title="SAP system status on $(hostname)"
     [[ "$target" != "ALL" ]] && title="SAP system ${target} status on $(hostname)"
-    status_block "$target" 0 "$title"
+    status_block "$target" 1 "$title"
+}
+
+# Index of the instance <SID> <SN>; returns 1 if not found
+find_instance(){
+    local sid=$1 nr=$2 n
+    for (( n=0; n<${#I_SID[@]}; n++ )); do
+        [[ "${I_SID[n]}" == "$sid" && "${I_NR[n]}" == "$nr" ]] && { echo "$n"; return 0; }
+    done
+    return 1
+}
+
+# instance_stop / instance_start / instance_restart <SID> <SN>
+function_instance_action(){
+    local action=$1 sid=$2 nr=$3 n
+    if ! n=$(find_instance "$sid" "$nr"); then
+        local m names=()
+        for m in $(target_instances "$sid"); do names+=("$(inst_name "$m")"); done
+        err "Instance number ${nr} of ${sid} not found on this host. Instances of ${sid}: ${names[*]:-none}"
+        return 1
+    fi
+    log "Processing single instance ==> $(inst_label "$n")"
+    case "$action" in
+        stop|start) instance_action "$action" "$n" ;;
+        restart)    instance_action stop "$n" && instance_action start "$n" ;;
+    esac
 }
 
 function_system_stop(){
@@ -558,6 +598,10 @@ function_system_stop(){
     fi
     local sid
     if [[ "$target" == "ALL" ]]; then
+        for sid in $(systems_with_types SMDA); do
+            log "Processing Diagnostics Agent: $sid"
+            run_types stop "$sid" SMDA || return 1
+        done
         for sid in $(systems_with_types J SCS); do
             log "Processing JAVA system: $sid"
             run_types stop "$sid" J SCS || return 1
@@ -576,7 +620,7 @@ function_system_stop(){
         done
     else
         log "Processing SAP system ==> $target"
-        run_types stop "$target" J D DVEBMGS SCS ASCS C HDB || return 1
+        run_types stop "$target" SMDA J D DVEBMGS SCS ASCS C HDB || return 1
     fi
 }
 
@@ -604,9 +648,13 @@ function_system_start(){
             log "Processing Content Server system: $sid"
             run_types start "$sid" C || return 1
         done
+        for sid in $(systems_with_types SMDA); do
+            log "Processing Diagnostics Agent: $sid"
+            run_types start "$sid" SMDA || return 1
+        done
     else
         log "Processing SAP system ==> $target"
-        run_types start "$target" HDB ASCS SCS C DVEBMGS D J || return 1
+        run_types start "$target" HDB ASCS SCS C DVEBMGS D J SMDA || return 1
     fi
 }
 
@@ -920,6 +968,7 @@ fi
 
 command=$1
 arg2=$2
+arg3=$3
 
 case "$command" in
     ""|help|-h|--help|-help)
@@ -941,7 +990,7 @@ else
     log "--> NEW EXECUTION <--"
 fi
 log "$(function_script_version)"
-log "Script called with command: $command and option: $arg2"
+log "Script called with command: $command and option: $arg2${arg3:+ $arg3}"
 
 # 'instance_status detail' is documented as the detailed status
 if [[ "$command" == "instance_status" && "${arg2,,}" == "detail" ]]; then
@@ -951,7 +1000,8 @@ fi
 target=$(normalize_target "$arg2")
 
 case "$command" in
-    system_stop|system_start|system_restart|db_stop|db_start|db_restart|all_stop|all_start|all_restart)
+    system_stop|system_start|system_restart|db_stop|db_start|db_restart|all_stop|all_start|all_restart|\
+    instance_stop|instance_start|instance_restart)
         acquire_lock ;;
 esac
 
@@ -971,6 +1021,24 @@ case "$command" in
     instance_version)
         require_known_sid "$target" $(all_instance_sids)
         function_instance_version "$target"; rc=$? ;;
+    instance_stop|instance_start|instance_restart)
+        if [[ -z "$arg2" || -z "$arg3" || "$target" == "ALL" ]]; then
+            err "'$command' needs a SID and an instance number, e.g. $command PRD 01"
+            exit 1
+        fi
+        if [[ ! "$arg3" =~ ^[0-9]{1,2}$ ]]; then
+            err "Instance number '$arg3' is not valid (00-99)"
+            exit 1
+        fi
+        require_known_sid "$target" $(sap_sids)
+        nr=$(printf '%02d' "$((10#$arg3))")
+        function_instance_action "${command#instance_}" "$target" "$nr"; rc=$?
+        # Final status of the instance (also after an error). rc stays the one of the action.
+        if n=$(find_instance "$target" "$nr"); then
+            echo ""
+            status_block_idx "$n" "Status after ${command} ${target} ${nr}"
+        fi
+        ;;
     system_status)
         require_known_sid "$target" $(sap_sids)
         function_system_status "$target"; rc=$? ;;

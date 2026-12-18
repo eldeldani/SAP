@@ -5,11 +5,13 @@
 #   ansible-playbook -i <inventory> sap_instances.yml -e "target_hosts=TYSV096* command=all_status SID=all"
 #   ansible-playbook -i <inventory> sap_instances.yml -e "target_hosts=TYSV096* command=system_stop SID=PRD dry_run=true"
 #   ansible-playbook -i <inventory> sap_instances.yml -e "target_hosts=TYSV096* command=all_stop SID=all" --check   (= dry_run)
+#   ansible-playbook -i <inventory> sap_instances.yml -e "target_hosts=TYSV096* command=instance_restart SID=PRD SN=01"
 #
 # Variables:
 #   target_hosts    (required) host pattern
 #   command         (required) sap_instances.sh command (see allowed_commands)
 #   SID             SID, DB name (e.g. PRD or HDP@HDP) or all. Default: all
+#   SN              instance number (00-99), required for instance_stop/instance_start/instance_restart
 #   dry_run         true -> script runs with --dry-run (also enabled by ansible --check). Default: false
 #   fail_on_status  true -> status commands fail when something is not running. Default: false
 #   sap_env         extra environment for the script, e.g. -e '{"sap_env": {"HA_ABORT": "1"}}'
@@ -21,6 +23,7 @@
   vars:
     command: ""
     SID: "all"
+    SN: ""
     dry_run: false
     fail_on_status: false
     sap_env: {}
@@ -32,6 +35,9 @@
       - instance_status
       - instance_status_det
       - instance_version
+      - instance_stop
+      - instance_start
+      - instance_restart
       - system_status
       - system_stop
       - system_start
@@ -62,6 +68,8 @@
       - version
       - help
     sap_sid: "{{ SID | default('all', true) | string }}"
+    sap_sn: "{{ SN | default('', true) | string }}"
+    sn_commands: [instance_stop, instance_start, instance_restart]
     sap_dry_run: "{{ (dry_run | bool) or ansible_check_mode }}"
   tasks:
     - name: Validate parameters
@@ -69,8 +77,11 @@
         that:
           - command in allowed_commands
           - sap_sid is match('^([A-Za-z0-9]{3}(@[A-Za-z0-9]{3})?|all|ALL|None)$')
+          - sap_sn is match('^[0-9]{0,2}$')
+          - command not in sn_commands or (sap_sn | length > 0 and sap_sid | lower not in ['all', 'none'])
         fail_msg: >-
-          Invalid parameters: command='{{ command }}' SID='{{ sap_sid }}'.
+          Invalid parameters: command='{{ command }}' SID='{{ sap_sid }}' SN='{{ sap_sn }}'.
+          instance_stop/instance_start/instance_restart need SID and SN (e.g. SID=PRD SN=01).
           Allowed commands: {{ allowed_commands | join(', ') }}
         quiet: true
 
@@ -86,7 +97,7 @@
 
     - name: Execute SAP Instances script
       ansible.builtin.command:
-        argv: "{{ [script_dest] + (['--dry-run'] if sap_dry_run | bool else []) + [command, sap_sid] }}"
+        argv: "{{ [script_dest] + (['--dry-run'] if sap_dry_run | bool else []) + [command, sap_sid] + ([sap_sn] if command in sn_commands else []) }}"
       environment: "{{ sap_env }}"
       register: script_output
       check_mode: false
@@ -108,7 +119,7 @@
     - name: Report result
       ansible.builtin.fail:
         msg: >-
-          sap_instances.sh {{ command }} {{ sap_sid }} finished with rc={{ script_output.rc | default('n/a') }}
+          sap_instances.sh {{ command }} {{ sap_sid }} {{ sap_sn if command in sn_commands else '' }} finished with rc={{ script_output.rc | default('n/a') }}
           {{ script_output.msg | default('') }}
       when: >-
         (script_output.rc | default(1) | int) != 0 and
