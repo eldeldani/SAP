@@ -1,5 +1,12 @@
 {#-
-  Deploys and runs sap_instances.sh (>= 2.1.0) on the minion.
+  Deploys and runs sap_instances.sh on the minion.
+
+  Version: 1.2.0 (2026-12-18)  -  requires sap_instances.sh >= 2.3.0
+  History:
+    1.0.0 - 2026-11-30 - Adapted to sap_instances.sh 2.1.0: pillar validation, status commands rc=1 not a
+                         failure (fail_on_status), script in /usr/local/sbin, dry_run, env, timeout.
+    1.1.0 - 2026-12-18 - instance_stop/instance_start/instance_restart and SN pillar (script >= 2.3.0).
+    1.2.0 - 2026-12-18 - Own version; checks the version of salt://sap_instances.sh before deploying it.
 
   Examples:
     salt '<minion>' state.apply sap_instances pillar='{"command": "all_status", "SID": "all"}'
@@ -16,6 +23,12 @@
     env             extra environment for the script, e.g. {"HA_ABORT": "1"}
     run_timeout     max seconds for the script. Default: 7200
 -#}
+{%- set sls_version = '1.2.0' %}
+{%- set min_script_version = '2.3.0' %}
+{#- Version of the script on the Salt master (salt://sap_instances.sh), '0' if not found #}
+{%- set script_match = salt['cp.get_file_str']('salt://sap_instances.sh') | string | regex_search('SCRIPT_VERSION="([0-9.]+)"') %}
+{%- set script_version = script_match[0] if script_match else '0' %}
+{%- set script_version_ok = (script_version.split('.') | map('int') | list) >= (min_script_version.split('.') | map('int') | list) %}
 {%- set allowed_commands = ['instance_list', 'instance_status', 'instance_status_det', 'instance_version',
                             'instance_stop', 'instance_start', 'instance_restart',
                             'system_status', 'system_stop', 'system_start', 'system_restart',
@@ -42,7 +55,15 @@
 sap_instances_invalid_parameters:
   test.fail_without_changes:
     - name: "Invalid pillar: command='{{ command }}' SID='{{ sid }}' SN='{{ sn }}'. instance_stop/start/restart need SID and SN. Allowed commands: {{ allowed_commands | join(', ') }}"
+{%- elif not script_version_ok %}
+sap_instances_script_too_old:
+  test.fail_without_changes:
+    - name: "salt://sap_instances.sh on the Salt master is version {{ script_version }}, but sap_instances.sls {{ sls_version }} needs sap_instances.sh >= {{ min_script_version }}. Copy the current script from the repository."
 {%- else %}
+sap_instances_version:
+  test.succeed_without_changes:
+    - name: "sap_instances.sls {{ sls_version }} deploying sap_instances.sh {{ script_version }}"
+
 sap_instances_script:
   file.managed:
     - name: {{ script }}

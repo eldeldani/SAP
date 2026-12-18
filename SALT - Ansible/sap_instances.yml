@@ -1,5 +1,12 @@
 ---
-# Deploys and runs sap_instances.sh (>= 2.1.0) on the target hosts.
+# Deploys and runs sap_instances.sh on the target hosts.
+#
+# Version: 1.2.0 (2026-12-18)  -  requires sap_instances.sh >= 2.3.0
+# History:
+#   1.0.0 - 2026-11-30 - Adapted to sap_instances.sh 2.1.0: parameter validation, status commands rc=1 not a
+#                        failure (fail_on_status), script in /usr/local/sbin, dry_run / --check, sap_env, async.
+#   1.1.0 - 2026-12-18 - instance_stop/instance_start/instance_restart and SN parameter (script >= 2.3.0).
+#   1.2.0 - 2026-12-18 - Own version; checks the version of the script on the Ansible server before deploying it.
 #
 # Examples:
 #   ansible-playbook -i <inventory> sap_instances.yml -e "target_hosts=TYSV096* command=all_status SID=all"
@@ -21,6 +28,8 @@
   become: true
   gather_facts: false
   vars:
+    playbook_version: "1.2.0"
+    min_script_version: "2.3.0"
     command: ""
     SID: "all"
     SN: ""
@@ -84,6 +93,21 @@
           instance_stop/instance_start/instance_restart need SID and SN (e.g. SID=PRD SN=01).
           Allowed commands: {{ allowed_commands | join(', ') }}
         quiet: true
+
+    # The script is read on the Ansible server (script_src) before it is copied to the hosts
+    - name: Check sap_instances.sh version
+      ansible.builtin.assert:
+        that:
+          - script_version is version(min_script_version, '>=')
+        fail_msg: >-
+          {{ script_src }} on the Ansible server is version {{ script_version }}, but sap_instances.yml
+          {{ playbook_version }} needs sap_instances.sh >= {{ min_script_version }}.
+          Copy the current sap_instances.sh from the repository to {{ script_src }}.
+        success_msg: >-
+          sap_instances.yml {{ playbook_version }} deploying sap_instances.sh {{ script_version }} from {{ script_src }}
+      vars:
+        script_version: '{{ (lookup(''ansible.builtin.file'', script_src) | regex_search(''SCRIPT_VERSION="([0-9.]+)"'', ''\\1'') or [''0'']) | first }}'
+      run_once: true
 
     # Also in --check mode: the dry run needs the script on the host
     - name: Copy SAP Instances script
