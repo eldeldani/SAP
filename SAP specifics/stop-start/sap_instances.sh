@@ -10,7 +10,7 @@
 
 # Script version
 declare -r SCRIPT_NAME="$(basename "$0")"
-declare -r SCRIPT_VERSION="2.4.1"
+declare -r SCRIPT_VERSION="2.5.0"
 declare -r SCRIPT_DATE="2026-12-18"
 # History of changes:
 # 2.0.11 - 2026-10-28 - Hosts with only ASCS or SCS instances were not being stopped or started correctly.
@@ -34,6 +34,10 @@ declare -r SCRIPT_DATE="2026-12-18"
 #                       anything is not STOPPED (after a stop) or not RUNNING (after a start/restart).
 # 2.4.1  - 2026-12-18 - Test mode: one banner at the start and one at the end instead of a
 #                       "[TEST MODE] Not executed" line after every command.
+# 2.5.0  - 2026-12-18 - Readable output: run header/footer, short timestamps, '###' sections, '>>>' steps,
+#                       commands indented under their step, ' OK '/' !! ' results with duration.
+#                       Command output (R3trans, sapcontrol, cleanipc...) only shown on error (VERBOSE=1: always).
+#                       Colours on an interactive terminal only (USE_COLOR=auto|always|never); log file stays plain.
 
 # ---------------------------------------------------------------------------
 # Configuration (can be overridden with environment variables)
@@ -51,6 +55,8 @@ declare -r R3TRANS_RETRIES="${R3TRANS_RETRIES:-30}"
 declare -r R3TRANS_WAIT="${R3TRANS_WAIT:-20}"
 declare -r SAPSTARTSRV_WAIT="${SAPSTARTSRV_WAIT:-60}"                 # max wait for sapstartsrv (s)
 declare -r HA_ABORT="${HA_ABORT:-0}"                                  # 1 = abort if instance is HA-controlled
+declare -r VERBOSE="${VERBOSE:-0}"                                    # 1 = always show command output
+declare -r USE_COLOR="${USE_COLOR:-auto}"                             # auto = only on an interactive terminal
 
 # Some commands executed through 'su -' complain when TERM is not set (Ansible/Salt runs)
 export TERM="${TERM:-xterm-256color}"
@@ -70,9 +76,39 @@ declare -i STAT_RUNNING=0 STAT_STOPPED=0 STAT_OTHER=0
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-log()  { echo "$(date): $*"; }
-warn() { echo "$(date): ! Warning: $*"; }
-err()  { echo "$(date): ! Error: $*"; }
+# Output layout (text always starts at column 14):
+#   15:01:02 ### Section (system, database group, status table)
+#   15:01:02 >>> Step (stop/start of one instance or database)
+#                $ command being executed
+#                | command output (only on error or with VERBOSE=1)
+#   15:01:04     information
+#   15:01:04  OK result
+#   15:01:04  !  Warning: ...
+#   15:01:04  !! Error: ...
+declare C_BOLD="" C_OK="" C_ERR="" C_WARN="" C_STEP="" C_DIM="" C_RESET=""
+declare -r RULE="=========================================================================="
+ts()      { date +%H:%M:%S; }
+log()     { echo "$(ts)     $*"; }
+section() { echo ""; echo "${C_BOLD}$(ts) ### $*${C_RESET}"; }
+step()    { echo "${C_STEP}$(ts) >>> $*${C_RESET}"; }
+cmdline() { echo "${C_DIM}             \$ $*${C_RESET}"; }
+ok()      { echo "${C_OK}$(ts)  OK $*${C_RESET}"; }
+warn()    { echo "${C_WARN}$(ts)  !  Warning: $*${C_RESET}"; }
+err()     { echo "${C_ERR}$(ts)  !! Error: $*${C_RESET}"; }
+# Result of a stop/start: not printed in test mode (nothing was executed)
+done_ok() { (( testexec )) || ok "$*"; }
+# Command output, indented under its command
+show_output(){ [[ -n "$1" ]] && sed 's/^/             | /' <<<"$1"; return 0; }
+fmt_dur(){ local s=$1; if (( s >= 60 )); then echo "$(( s / 60 ))m $(( s % 60 ))s"; else echo "${s}s"; fi; }
+# Light separator between the actions and the final status
+divider(){ echo ""; echo "${C_BOLD}---------- $* ----------${C_RESET}"; }
+
+setup_colors(){
+    if [[ "$USE_COLOR" == "always" || ( "$USE_COLOR" == "auto" && -t 1 ) ]]; then
+        C_BOLD=$'\e[1m'; C_OK=$'\e[1;32m'; C_ERR=$'\e[1;31m'; C_WARN=$'\e[1;33m'
+        C_STEP=$'\e[1;36m'; C_DIM=$'\e[2m'; C_RESET=$'\e[0m'
+    fi
+}
 
 function_script_version(){
     echo "${SCRIPT_NAME} version ${SCRIPT_VERSION} (${SCRIPT_DATE})"
@@ -125,9 +161,9 @@ print_table(){
             for (r = 1; r <= rows; r++) {
                 line = ""
                 for (i = 1; i <= nf; i++) line = line sprintf("%-" (w[i] + 2) "s", cell[r, i])
-                sub(/ +$/, "", line); print "  " line
+                sub(/ +$/, "", line); print "             " line
                 if (r == 1) { total = 2 * (nf - 1); for (i = 1; i <= nf; i++) total += w[i]
-                              sep = ""; for (k = 1; k <= total; k++) sep = sep "-"; print "  " sep }
+                              sep = ""; for (k = 1; k <= total; k++) sep = sep "-"; print "             " sep }
             }
         }'
 }
@@ -159,12 +195,12 @@ status_text(){
 
 # Runs a command as <sid>adm that CHANGES state: printed, skipped in test mode
 run_sidadm(){
-    local user="${1,,}adm" cmd="$2"
-    log "Command: su - ${user} -c \"${cmd}\""
-    if (( testexec )); then
-        return 0
-    fi
-    su - "$user" -c "$cmd"
+    local user="${1,,}adm" cmd="$2" out rc
+    cmdline "su - ${user} -c \"${cmd}\""
+    (( testexec )) && return 0
+    out=$(su - "$user" -c "$cmd" 2>&1); rc=$?
+    (( rc != 0 || VERBOSE )) && show_output "$out"
+    return $rc
 }
 
 # Runs a read-only command as <sid>adm (also executed in test mode)
@@ -175,11 +211,12 @@ query_sidadm(){
 
 # Runs a saphostctrl command that CHANGES state: printed, skipped in test mode
 run_hostctrl(){
-    log "Command: ${SAPHOSTCTRL} $*"
-    if (( testexec )); then
-        return 0
-    fi
-    "$SAPHOSTCTRL" "$@"
+    local out rc
+    cmdline "${SAPHOSTCTRL} $*"
+    (( testexec )) && return 0
+    out=$("$SAPHOSTCTRL" "$@" 2>&1); rc=$?
+    (( rc != 0 || VERBOSE )) && show_output "$out"
+    return $rc
 }
 
 # Unique SIDs (file order) having at least one instance of the given types
@@ -323,7 +360,8 @@ Other commands:
   help       Shows this help message
 
 Environment variables: TESTEXEC, SAP_INSTANCES_LOG, SAP_INSTANCES_LOCK, SAPCONTROL_TIMEOUT, SAPCONTROL_DELAY,
-  R3TRANS_RETRIES, R3TRANS_WAIT, SAPSTARTSRV_WAIT, HA_ABORT (1 = abort when an instance is HA-controlled)
+  R3TRANS_RETRIES, R3TRANS_WAIT, SAPSTARTSRV_WAIT, HA_ABORT (1 = abort when an instance is HA-controlled),
+  VERBOSE (1 = always show command output), USE_COLOR (auto|always|never)
 
 Examples:
     ${0} instance_list
@@ -351,7 +389,7 @@ ensure_sapstartsrv(){
     local n=$1 rc
     instance_rc "$n"; rc=$?
     (( rc != 1 )) && return 0
-    warn "sapstartsrv of $(inst_label "$n") is not reachable. Starting it..."
+    warn "sapstartsrv is not reachable. Starting it..."
     if ! run_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function StartService ${I_SID[n]}"; then
         err "Unable to start sapstartsrv for $(inst_label "$n")"
         return 1
@@ -362,7 +400,7 @@ ensure_sapstartsrv(){
         sleep 5; (( waited += 5 ))
         instance_rc "$n"; rc=$?
         if (( rc != 1 )); then
-            log "sapstartsrv of $(inst_label "$n") is now available."
+            log "sapstartsrv is now available."
             return 0
         fi
     done
@@ -391,29 +429,34 @@ check_db_connectivity(){
     [[ -n "${DB_CONNECTIVITY_OK[$sid]}" ]] && return 0
     local retries=$R3TRANS_RETRIES
     (( testexec )) && retries=1
+    local out=""
     for (( k=1; k<=retries; k++ )); do
-        log "Attempt $k: Checking DB connectivity for ${sid} using R3trans -d..."
-        if query_sidadm "$sid" "R3trans -d"; then
-            log "SAP Application can connect to DB. Proceeding with startup."
+        out=$(query_sidadm "$sid" "R3trans -d" 2>&1)
+        if (( $? == 0 )); then
+            log "R3trans -d: database connection OK$( (( k > 1 )) && echo " (attempt $k)")"
+            (( VERBOSE )) && show_output "$out"
             DB_CONNECTIVITY_OK[$sid]=1
             return 0
         fi
         if (( testexec )); then
-            warn "[TEST MODE] R3trans -d failed for ${sid}. A real start would wait up to $(( R3TRANS_RETRIES * R3TRANS_WAIT ))s and then abort."
+            warn "R3trans -d failed for ${sid}. A real start would retry for up to $(( R3TRANS_RETRIES * R3TRANS_WAIT ))s and then abort."
             DB_CONNECTIVITY_OK[$sid]=1
             return 0
         fi
-        (( k < retries )) && { log "R3trans -d failed. Waiting ${R3TRANS_WAIT}s before retrying..."; sleep "$R3TRANS_WAIT"; }
+        if (( k < retries )); then
+            warn "R3trans -d failed (attempt $k/$retries). Retrying in ${R3TRANS_WAIT}s..."
+            sleep "$R3TRANS_WAIT"
+        fi
     done
-    err "DB connectivity check failed for ${sid}. Skipping startup."
+    err "R3trans -d failed $retries times: no database connection for ${sid}. Startup skipped."
+    show_output "$out"
     return 1
 }
 
 function_cleanipc(){
     local sid=$1 nr=$2
-    log "Cleaning Shared Memory/semaphores..."
     if ! run_sidadm "$sid" "cleanipc ${nr} remove"; then
-        warn "Error cleaning Shared Memory/semaphores for ${sid} instance ${nr}"
+        warn "cleanipc (shared memory/semaphores) failed for ${sid} instance ${nr}"
     fi
     return 0
 }
@@ -422,24 +465,27 @@ function_cleanipc(){
 instance_action(){
     local action=$1 n=$2
     local sid="${I_SID[n]}" nr="${I_NR[n]}" type="${I_TYPE[n]}"
-    local verb fn
+    local verb past fn t0 rc hint=""
     if [[ "$action" == "stop" ]]; then
-        verb="Stopping"; fn="StopWait ${SAPCONTROL_TIMEOUT} ${SAPCONTROL_DELAY}"
+        verb="Stop"; past="Stopped"; fn="StopWait ${SAPCONTROL_TIMEOUT} ${SAPCONTROL_DELAY}"
     else
-        verb="Starting"; fn="StartWait ${SAPCONTROL_TIMEOUT} ${SAPCONTROL_DELAY}"
+        verb="Start"; past="Started"; fn="StartWait ${SAPCONTROL_TIMEOUT} ${SAPCONTROL_DELAY}"
     fi
+    step "${verb} $(inst_label "$n")"
     ensure_sapstartsrv "$n" || return 1
     check_ha "$n" || return 1
     if [[ "$action" == "start" && ( "$type" == "D" || "$type" == "DVEBMGS" ) ]]; then
-        log "Checking DB connectivity before starting $(inst_label "$n")"
         check_db_connectivity "$sid" || return 1
     fi
-    log "${verb} $(inst_label "$n")"
-    if ! run_sidadm "$sid" "sapcontrol -nr ${nr} -function ${fn}"; then
-        err "${verb} failed: $(inst_label "$n")"
+    t0=$SECONDS
+    run_sidadm "$sid" "sapcontrol -nr ${nr} -function ${fn}"; rc=$?
+    if (( rc != 0 )); then
+        (( rc == 2 )) && hint=", timeout ${SAPCONTROL_TIMEOUT}s"
+        err "${verb} failed after $(fmt_dur $(( SECONDS - t0 ))) (sapcontrol rc=${rc}${hint}): $(inst_label "$n")"
         return 1
     fi
     [[ "$action" == "stop" ]] && function_cleanipc "$sid" "$nr"
+    done_ok "${past} in $(fmt_dur $(( SECONDS - t0 )))"
     return 0
 }
 
@@ -466,7 +512,7 @@ function_instance_list(){
         return 0
     fi
     local n idx; idx=$(target_instances "$target")
-    log "=== SAP instances on $(hostname) ==="
+    section "SAP instances on $(hostname)"
     {
         printf 'SID\tTYPE\tINSTANCE\tHOST\tPROFILE\n'
         for n in $idx; do
@@ -489,13 +535,13 @@ status_block_idx(){
     local -A st=()
     local -i running=0 stopped=0 partial=0 unknown=0
     [[ -z "$idx" ]] && return 0
+    section "${title}"
     log "Querying $(wc -w <<<"$idx") instance(s) with 'sapcontrol -function GetProcessList'..."
     for n in $idx; do
         instance_rc "$n"; rc=$?
         st[$n]=$rc
         case $rc in 3) running+=1 ;; 4) stopped+=1 ;; 0|2) partial+=1 ;; *) unknown+=1 ;; esac
     done
-    log "=== ${title} ==="
     {
         printf 'SID\tTYPE\tINSTANCE\tHOST\tSTATUS\n'
         for n in $idx; do
@@ -533,12 +579,10 @@ function_instance_status_det(){
         return 1
     fi
     for n in $idx; do
-        echo "====================================================="
-        log "$(inst_label "$n")"
-        log "Command: su - ${I_SID[n],,}adm -c \"sapcontrol -nr ${I_NR[n]} -function GetProcessList\""
-        query_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function GetProcessList"
+        section "$(inst_label "$n")"
+        cmdline "su - ${I_SID[n],,}adm -c \"sapcontrol -nr ${I_NR[n]} -function GetProcessList\""
+        query_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function GetProcessList" 2>&1 | sed 's/^/             /'
     done
-    echo "====================================================="
     status_block "$target" 1 "SAP instance status on $(hostname)"
 }
 
@@ -554,12 +598,10 @@ function_instance_version(){
         return 1
     fi
     for n in $idx; do
-        echo "=================================="
-        log "$(inst_label "$n")"
-        log "Command: su - ${I_SID[n],,}adm -c \"sapcontrol -nr ${I_NR[n]} -function GetVersionInfo\""
-        query_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function GetVersionInfo"
+        section "$(inst_label "$n")"
+        cmdline "su - ${I_SID[n],,}adm -c \"sapcontrol -nr ${I_NR[n]} -function GetVersionInfo\""
+        query_sidadm "${I_SID[n]}" "sapcontrol -nr ${I_NR[n]} -function GetVersionInfo" 2>&1 | sed 's/^/             /'
     done
-    echo "=================================="
 }
 
 # Status of the SAP systems (Diagnostics Agents included)
@@ -592,7 +634,7 @@ function_instance_action(){
         err "Instance number ${nr} of ${sid} not found on this host. Instances of ${sid}: ${names[*]:-none}"
         return 1
     fi
-    log "Processing single instance ==> $(inst_label "$n")"
+    section "Instance ${sid} $(inst_name "$n")"
     case "$action" in
         stop|start) instance_action "$action" "$n" ;;
         restart)    instance_action stop "$n" && instance_action start "$n" ;;
@@ -608,27 +650,27 @@ function_system_stop(){
     local sid
     if [[ "$target" == "ALL" ]]; then
         for sid in $(systems_with_types SMDA); do
-            log "Processing Diagnostics Agent: $sid"
+            section "Diagnostics Agent $sid"
             run_types stop "$sid" SMDA || return 1
         done
         for sid in $(systems_with_types J SCS); do
-            log "Processing JAVA system: $sid"
+            section "JAVA system $sid"
             run_types stop "$sid" J SCS || return 1
         done
         for sid in $(systems_with_types D DVEBMGS ASCS); do
-            log "Processing ABAP system: $sid"
+            section "ABAP system $sid"
             run_types stop "$sid" D DVEBMGS ASCS || return 1
         done
         for sid in $(systems_with_types C); do
-            log "Processing Content Server system: $sid"
+            section "Content Server $sid"
             run_types stop "$sid" C || return 1
         done
         for sid in $(systems_with_types HDB); do
-            log "Processing HDB system: $sid"
+            section "HANA system $sid"
             run_types stop "$sid" HDB || return 1
         done
     else
-        log "Processing SAP system ==> $target"
+        section "SAP system $target"
         run_types stop "$target" SMDA J D DVEBMGS SCS ASCS C HDB || return 1
     fi
 }
@@ -642,27 +684,27 @@ function_system_start(){
     local sid
     if [[ "$target" == "ALL" ]]; then
         for sid in $(systems_with_types HDB); do
-            log "Processing HDB system: $sid"
+            section "HANA system $sid"
             run_types start "$sid" HDB || return 1
         done
         for sid in $(systems_with_types D DVEBMGS ASCS); do
-            log "Processing ABAP system: $sid"
+            section "ABAP system $sid"
             run_types start "$sid" ASCS DVEBMGS D || return 1
         done
         for sid in $(systems_with_types J SCS); do
-            log "Processing JAVA system: $sid"
+            section "JAVA system $sid"
             run_types start "$sid" SCS J || return 1
         done
         for sid in $(systems_with_types C); do
-            log "Processing Content Server system: $sid"
+            section "Content Server $sid"
             run_types start "$sid" C || return 1
         done
         for sid in $(systems_with_types SMDA); do
-            log "Processing Diagnostics Agent: $sid"
+            section "Diagnostics Agent $sid"
             run_types start "$sid" SMDA || return 1
         done
     else
-        log "Processing SAP system ==> $target"
+        section "SAP system $target"
         run_types start "$target" HDB ASCS SCS C DVEBMGS D J SMDA || return 1
     fi
 }
@@ -738,6 +780,7 @@ function_db_status(){
     local -A d_type=() d_status=() d_detail=()
     local -i running=0 other=0 db_stopped=0
     if [[ "$target" == "ALL" ]]; then dbs=("${DB_SYSTEMS[@]}"); else dbs=("$target"); fi
+    section "Database status on $(hostname)"
     log "Querying ${#dbs[@]} database(s) with 'saphostctrl -function GetDatabaseStatus'..."
     for db in "${dbs[@]}"; do
         if ! db_type=$(function_db_type "$db"); then
@@ -757,7 +800,6 @@ function_db_status(){
             [[ "${status,,}" == "stopped" ]] && db_stopped+=1
         fi
     done
-    log "=== Database status on $(hostname) ==="
     {
         printf 'DATABASE\tTYPE\tSTATUS\n'
         for db in "${dbs[@]}"; do printf '%s\t%s\t%s\n' "$db" "${d_type[$db]}" "${d_status[$db]}"; done
@@ -765,7 +807,7 @@ function_db_status(){
     for db in "${dbs[@]}"; do
         [[ -n "${d_detail[$db]}" ]] || continue
         log "Details for ${db}:"
-        sed 's/^/    /' <<<"${d_detail[$db]}"
+        show_output "${d_detail[$db]}"
     done
     log "Summary: ${running} running, ${other} not running or unknown"
     STAT_RUNNING+=running; STAT_STOPPED+=db_stopped; STAT_OTHER+=other-db_stopped
@@ -791,41 +833,42 @@ function_oracle_listener(){
     # Listener name from listener.ora, 'LISTENER' if not found
     LISTENER_NAME=$(su - "$ORA_USER" -c "grep -iE '^[[:blank:]]*[[:alpha:]_][[:alnum:]_]*[[:blank:]]*=[[:blank:]]*\$' \"\$ORACLE_HOME/network/admin/listener.ora\" | grep -vi '^[[:blank:]]*SID' | awk -F= '{gsub(/[[:blank:]]/, \"\", \$1); print \$1}' | head -1")
     [[ -z "$LISTENER_NAME" ]] && LISTENER_NAME="LISTENER"
-    log "${ACTION^} listener '$LISTENER_NAME' for SID '$SID'..."
-    local cmd="lsnrctl ${ACTION/check/status} ${LISTENER_NAME}"
-    log "Command: su - ${ORA_USER} -c \"${cmd}\""
-    if [[ "$ACTION" != "check" ]] && (( testexec )); then
-        return 0
+    local cmd="lsnrctl ${ACTION/check/status} ${LISTENER_NAME}" out rc
+    cmdline "su - ${ORA_USER} -c \"${cmd}\""
+    if [[ "$ACTION" == "check" ]]; then
+        su - "$ORA_USER" -c "$cmd"
+        return
     fi
-    su - "$ORA_USER" -c "$cmd"
+    (( testexec )) && return 0
+    out=$(su - "$ORA_USER" -c "$cmd" 2>&1); rc=$?
+    (( rc != 0 || VERBOSE )) && show_output "$out"
+    return $rc
 }
 
 # db_action <stop|start> <DBNAME> : one database, with -force retry and Oracle listener
 db_action(){
-    local action=$1 db_name=$2 db_type fn verb
-    if [[ "$action" == "stop" ]]; then fn="StopDatabase"; verb="Stopping"; else fn="StartDatabase"; verb="Starting"; fi
+    local action=$1 db_name=$2 db_type fn verb past t0 forced=""
+    if [[ "$action" == "stop" ]]; then fn="StopDatabase"; verb="Stop"; past="stopped"; else fn="StartDatabase"; verb="Start"; past="started"; fi
     if ! db_type=$(function_db_type "$db_name"); then
         echo "$db_type"
         err "Unable to determine database type for $db_name"
         return 1
     fi
-    log "=== ${verb} database $db_name of type $db_type..."
-    if run_hostctrl -function "$fn" -dbname "$db_name" -dbtype "$db_type"; then
-        log "=== ${verb} database $db_name finished successfully."
-    else
-        warn "${verb} database $db_name failed. Trying with force option..."
-        if run_hostctrl -function "$fn" -dbname "$db_name" -dbtype "$db_type" -force; then
-            log "=== ${verb} database $db_name finished successfully with force option."
-        else
-            err "${verb} database $db_name failed even with force option."
+    step "${verb} database ${db_name} ($(db_type_friendly_name "$db_type"))"
+    t0=$SECONDS
+    if ! run_hostctrl -function "$fn" -dbname "$db_name" -dbtype "$db_type"; then
+        warn "${fn} failed. Retrying with -force..."
+        if ! run_hostctrl -function "$fn" -dbname "$db_name" -dbtype "$db_type" -force; then
+            err "${verb} of database ${db_name} failed, also with -force"
             return 1
         fi
+        forced=" (with -force)"
     fi
     # Oracle listeners are not stopped/started by saphostctrl
     if [[ "$db_type" == "ora" ]]; then
-        log "=== ${verb} Oracle listener for database $db_name..."
-        function_oracle_listener "$db_name" "$action" || warn "Oracle listener ${action} for $db_name returned an error"
+        function_oracle_listener "$db_name" "$action" || warn "Oracle listener ${action} for ${db_name} returned an error"
     fi
+    done_ok "Database ${past} in $(fmt_dur $(( SECONDS - t0 )))${forced}"
     return 0
 }
 
@@ -836,14 +879,16 @@ function_db_stop_start(){
         return 0
     fi
     if [[ "$db_name" != "ALL" ]]; then
+        section "Database $db_name"
         db_action "$action" "$db_name"
         return $?
     fi
+    section "Databases"
     local db db_type exit_rc=0
     for db in "${DB_SYSTEMS[@]}"; do
         db_type=$(function_db_type "$db" 2>/dev/null)
         if [[ "$db_type" == "hdb" ]]; then
-            log "Database $db is a HANA database, it is handled as an SAP instance. Skipping."
+            log "Database $db is HANA: handled as an SAP instance, skipped here."
             continue
         fi
         db_action "$action" "$db" || exit_rc=1
@@ -933,7 +978,12 @@ setup_logging(){
         mv -f "$LOG_FILE" "${LOG_FILE}.1"
     fi
     if ( umask 027; : >> "$LOG_FILE" ) 2>/dev/null; then
-        exec > >(tee -a "$LOG_FILE") 2>&1
+        if [[ -n "$C_RESET" ]]; then
+            # Colours on the terminal, plain text in the log file
+            exec > >(tee >(sed -u 's/\x1b\[[0-9;]*m//g' >> "$LOG_FILE")) 2>&1
+        else
+            exec > >(tee -a "$LOG_FILE") 2>&1
+        fi
     else
         echo "$(date): ! Warning: cannot write to $LOG_FILE, logging only to the terminal." >&2
     fi
@@ -982,17 +1032,35 @@ final_status_check(){
         err "Final status check failed: ${bad} instance(s)/database(s) not ${expected}"
         return 1
     fi
-    log "Final status check OK: everything ${expected}"
+    ok "Final status check: everything ${expected}"
+}
+
+# Run header and footer
+run_header(){
+    echo ""
+    echo "${C_BOLD}${RULE}${C_RESET}"
+    echo "${C_BOLD} $(function_script_version)  |  ${command}${arg2:+ $arg2}${arg3:+ $arg3}${C_RESET}"
+    echo " Host: $(hostname)  |  Started: $(date '+%Y-%m-%d %H:%M:%S %Z')  |  Log: ${LOG_FILE}"
+    echo "${C_BOLD}${RULE}${C_RESET}"
+}
+run_footer(){
+    local rc=$1 color="$C_OK" text="Finished successfully"
+    (( rc != 0 )) && { color="$C_ERR"; text="Finished with errors"; }
+    echo ""
+    echo "${color}${RULE}${C_RESET}"
+    echo "${color} ${text} (rc=${rc})  |  $(date '+%Y-%m-%d %H:%M:%S %Z')  |  Duration: $(fmt_dur "$SECONDS")${C_RESET}"
+    echo "${color}${RULE}${C_RESET}"
+    (( testexec )) && test_mode_banner end
 }
 
 # Very visible test mode banner. $1 = start|end
 test_mode_banner(){
-    local line="##########################################################################"
+    local line="${C_WARN}##########################################################################${C_RESET}"
     echo "$line"
     if [[ "$1" == "start" ]]; then
-        printf '####  %-64s####\n' "TEST MODE (--dry-run)" "Commands are only printed: nothing will be stopped or started."
+        printf "${C_WARN}####  %-64s####${C_RESET}\n" "TEST MODE (--dry-run)" "Commands are only printed: nothing will be stopped or started."
     else
-        printf '####  %-64s####\n' "END OF TEST MODE RUN" "NOTHING WAS EXECUTED: no instance or database was touched."
+        printf "${C_WARN}####  %-64s####${C_RESET}\n" "END OF TEST MODE RUN" "NOTHING WAS EXECUTED: no instance or database was touched."
     fi
     echo "$line"
 }
@@ -1016,6 +1084,7 @@ case "$command" in
         function_script_version; exit 0 ;;
 esac
 
+setup_colors
 setup_logging
 
 if (( EUID != 0 )); then
@@ -1023,14 +1092,11 @@ if (( EUID != 0 )); then
     exit 1
 fi
 
-log "--> NEW EXECUTION <--"
-if (( testexec )); then
-    test_mode_banner start
-    # Also printed when the script exits early (e.g. invalid SID)
-    trap 'test_mode_banner end' EXIT
-fi
-log "$(function_script_version)"
-log "Script called with command: $command and option: $arg2${arg3:+ $arg3}"
+SECONDS=0
+run_header
+(( testexec )) && test_mode_banner start
+# Footer (and end of test mode banner) also when the script exits early, e.g. invalid SID
+trap 'run_footer $?' EXIT
 
 # 'instance_status detail' is documented as the detailed status
 if [[ "$command" == "instance_status" && "${arg2,,}" == "detail" ]]; then
@@ -1075,7 +1141,7 @@ case "$command" in
         function_instance_action "${command#instance_}" "$target" "$nr"; rc=$?
         # Final status of the instance (also after an error) and check of the expected state
         if n=$(find_instance "$target" "$nr"); then
-            echo ""
+            divider "Final status"
             STAT_RUNNING=0; STAT_STOPPED=0; STAT_OTHER=0
             status_block_idx "$n" "Status after ${command} ${target} ${nr}"
             final_status_check "$command" || rc=1
@@ -1089,7 +1155,7 @@ case "$command" in
         require_known_sid "$target" $(sap_sids)
         "function_${command}" "$target"; rc=$?
         # Final status of the system(s) (also after an error) and check of the expected state
-        echo ""
+        divider "Final status"
         STAT_RUNNING=0; STAT_STOPPED=0; STAT_OTHER=0
         status_block "$target" 1 "Status after ${command} ${target}"
         final_status_check "$command" || rc=1
@@ -1109,8 +1175,7 @@ case "$command" in
         "function_${command}" "$target"; rc=$?
         # Final status after a stop/start/restart (also after an error) and check of the expected state
         if [[ "$command" != "all_status" ]]; then
-            echo ""
-            log "=== Status after ${command} ${target} ==="
+            divider "Final status"
             STAT_RUNNING=0; STAT_STOPPED=0; STAT_OTHER=0
             function_all_status "$target"
             final_status_check "$command" || rc=1
@@ -1122,5 +1187,4 @@ case "$command" in
         rc=1 ;;
 esac
 
-if (( rc == 0 )); then log "Finished successfully (rc=0)."; else log "Finished with errors (rc=$rc)."; fi
 exit $rc
