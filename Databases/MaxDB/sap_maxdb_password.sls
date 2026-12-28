@@ -5,41 +5,38 @@
   SUPERDBA, SAP<SID>) and updates the XUSER keys of <sid>adm and sqd<sid> that use them,
   with sap_maxdb_password.sh (Databases/MaxDB in the repository).
 
-  Version: 1.1.0 (2026-12-28)  -  uses sap_maxdb_password.sh >= 1.0.0
+  Version: 1.2.0 (2026-12-28)  -  uses sap_maxdb_password.sh >= 1.0.0
   History:
     1.0.0 - 2026-12-28 - First version (passwords in pillar).
     1.1.0 - 2026-12-28 - One new password for all users, read from a plain file next to this
                          sls; parameters as top-level pillar keys (SID, users, mode, dry_run).
+    1.2.0 - 2026-12-28 - The new password is passed in the pillar on the command line (password).
 
-  Files on the master, all in the same directory of file_roots (e.g. /srv/salt):
+  Files on the master, in the same directory of file_roots (e.g. /srv/salt):
     sap_maxdb_password.sls   this file
     sap_maxdb_password.sh    the script
-    sap_maxdb_password.txt   the new password, on the first line (create it only for the change)
-  The password is the same for every user changed: 8-18 characters, upper case letters and
-  digits, starting with a letter.
 
-  IMPORTANT: while sap_maxdb_password.txt exists, any minion can download it (salt://).
-  Create it right before the change, chmod 600, and delete it right after. The copy that Salt
-  caches on the minion is deleted at the end of every run.
+  The new password is the same for every user changed: 8-18 characters, upper case letters and
+  digits, starting with a letter. It goes to the script as environment variables, not as an
+  argument. Note: a password on the salt command line stays in the shell history and in the
+  Salt job cache of the master (keep_jobs, 24 h by default).
 
   Steps (distributed system: first the database host, then the application servers):
-    echo 'NEWPASSWORD1' > /srv/salt/sap_maxdb_password.txt; chmod 600 /srv/salt/sap_maxdb_password.txt
-    salt '<db host>'   state.apply sap_maxdb_password pillar='{"SID": "PRD", "dry_run": true}'
-    salt '<db host>'   state.apply sap_maxdb_password pillar='{"SID": "PRD"}'
-    salt '<app hosts>' state.apply sap_maxdb_password pillar='{"SID": "PRD"}'
-    rm /srv/salt/sap_maxdb_password.txt
+    salt '<db host>'   state.apply sap_maxdb_password pillar='{"SID": "PRD", "password": "NEWPASSWORD1", "dry_run": true}'
+    salt '<db host>'   state.apply sap_maxdb_password pillar='{"SID": "PRD", "password": "NEWPASSWORD1"}'
+    salt '<app hosts>' state.apply sap_maxdb_password pillar='{"SID": "PRD", "password": "NEWPASSWORD1"}'
 
   Pillar (command line):
     SID       (required) SAP SID detected on the minion (/usr/sap/sapservices)
+    password  (required) new password for the users changed
     users     users to change, list or comma separated. Default: control,superdba,sapsid
     mode      auto (default) | db | xuser. auto = db on the database host (sqd<sid> exists),
               xuser on application servers (only XUSER keys are updated)
     dry_run   true -> show what would be done, change nothing. Default: false
     current_superdba  only to change sapsid without changing superdba: current SUPERDBA password
 -#}
-{%- set sls_version = '1.1.0' %}
+{%- set sls_version = '1.2.0' %}
 {%- set script = '/usr/local/sbin/sap_maxdb_password.sh' %}
-{%- set pw_source = 'salt://sap_maxdb_password.txt' %}
 
 {%- set sid = salt['pillar.get']('SID', '') | string | upper %}
 {%- set users = salt['pillar.get']('users', 'control,superdba,sapsid') %}
@@ -49,11 +46,7 @@
 {%- set dry_run = salt['pillar.get']('dry_run', False) | to_bool %}
 {%- set current_superdba = salt['pillar.get']('current_superdba', '') | string %}
 
-{#- New password: first line of salt://sap_maxdb_password.txt #}
-{%- set pw_text = salt['cp.get_file_str'](pw_source) %}
-{%- set pw_lines = (pw_text | string).splitlines() if pw_text else [] %}
-{%- set password = pw_lines[0].strip() if pw_lines else '' %}
-{%- set pw_cached = salt['cp.is_cached'](pw_source) %}
+{%- set password = salt['pillar.get']('password', '') | string | trim %}
 
 {#- SIDs of the SAP instances on the minion (same detection as sap_instances.sh) #}
 {%- set detected = [] %}
@@ -89,7 +82,7 @@ sap_maxdb_password_bad_mode:
 {%- elif not password %}
 sap_maxdb_password_no_password:
   test.fail_without_changes:
-    - name: "No new password: put it on the first line of sap_maxdb_password.txt, in the same directory as sap_maxdb_password.sls on the master"
+    - name: "No new password: add it to the pillar, e.g. pillar='{\"SID\": \"{{ sid }}\", \"password\": \"NEWPASSWORD1\"}'"
 
 {%- else %}
 sap_maxdb_password_version:
@@ -118,13 +111,4 @@ sap_maxdb_password_run:
       {%- if current_superdba %}
       - CUR_PW_SUPERDBA: {{ current_superdba | yaml_squote }}
       {%- endif %}
-{%- endif %}
-
-{%- if pw_cached %}
-
-# The minion keeps a copy of salt://sap_maxdb_password.txt in its cache: delete it, whatever the result
-sap_maxdb_password_cache_cleanup:
-  file.absent:
-    - name: {{ pw_cached }}
-    - order: last
 {%- endif %}
