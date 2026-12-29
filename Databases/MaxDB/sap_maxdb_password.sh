@@ -1,18 +1,27 @@
 #!/bin/bash
-# Changes the passwords of the MaxDB standard users of an SAP ABAP system
-# (CONTROL, SUPERDBA, SAP<SID>) and updates the XUSER keys that use them.
+# Changes the passwords of the MaxDB standard users of an SAP system (CONTROL, SUPERDBA and
+# the schema user) and updates the XUSER keys that use them.
+# System types: ABAP (schema user SAP<SID>), NetWeaver Java (SAP<SID>DB), Content Server (SAPR3).
 # Created by Daniel Munoz
 #
 # Usage:
 #   sap_maxdb_password.sh [--dry-run] --sid <SID> [--users control,superdba,sapsid] [--mode auto|db|xuser]
+#                         [--type auto|abap|java|cs]
 #
-#   --sid      SAP SID (also the MaxDB database name)
-#   --users    users to change (default: control,superdba,sapsid)
+#   --sid      MaxDB database name (for ABAP and Java usually the SAP SID; for Content Server the
+#              database SID, e.g. NCQ)
+#   --users    users to change (default: control,superdba,sapsid). "sapsid" is the schema user:
+#              SAP<SID> (ABAP), SAP<SID>DB (Java) or SAPR3 (Content Server)
+#   --type     auto (default): java if /usr/sap/<SID>/J<nr> exists, cs if /usr/sap/<SID>/C<nr>
+#              exists or the XUSER key DEFAULT uses SAPR3 without ABAP instances, else abap
 #   --mode     auto  (default) db if MaxDB runs on this host (user sqd<sid> exists), else xuser
 #              db    change the passwords in the database and update the XUSER keys of this host
 #              xuser only update the XUSER keys of this host (application servers on other hosts),
 #                    after the change was done on the database host
 #   --dry-run  show what would be done, change nothing
+#
+# XUSER keys: those of <sid>adm and sqd<sid> (whichever exist). dbmcli runs as the first of them
+# that has the key c (on a Content Server host usually sqd<sid>).
 #
 # New passwords come from environment variables (never as arguments):
 #   NEW_PW_CONTROL, NEW_PW_SUPERDBA, NEW_PW_SAPSID   for the selected users
@@ -25,6 +34,8 @@
 # that the database is >= 7.9.10 and that DenyAuthentication allows SCRAMSHA256V2 (it never
 # changes that parameter). Not checked, to do before (2836809): MaxDB client >= 7.9.10 on all
 # application servers and the DB59/LC10/DBACOCKPIT adjustments of SAP Note 2781077.
+# Content Server: the SAPR3 password must be upper case letters and digits, because report
+# RSCMSPWS cannot set passwords with lower case letters (KBA 3013659).
 #
 # Steps on the database host (mode db), stopping at the first error:
 #   0. Checks: database ONLINE, dbmcli -U c works, backup of every .XUSER.62
@@ -33,19 +44,25 @@
 #   3. CONTROL : dbmcli -U c user_put CONTROL PASSWORD=...
 #   After each change, every XUSER key of <sid>adm and sqd<sid> that uses that user is rewritten
 #   with the new password, keeping its database, node, SQL mode, timeout and isolation.
-#   4. Verification: dbmcli -U c db_state, SUPERDBA SQL logon, R3trans -d
+#   4. Verification: dbmcli -U c db_state, SUPERDBA and schema user SQL logon, R3trans -d (ABAP)
+#   5. Reminder of the manual steps of the system type:
+#      Java: new password in the secure store (configtool: jdbc/pool/<SID>/Password, KBA 3081433)
+#            and restart of the Java instances
+#      Content Server: report RSCMSPWS in every SAP system that uses the repository (SAP Note 661852)
 # References: SAP Notes 25591 (DBM/SYSDBA/DBA passwords, checked against version 57), 39439 (XUSER
 # entries), 2836809 (case-sensitive passwords, avoided by the password rule) and 2120775 (overview).
 # Not done by this script (25591): DB59 secondary connections and logon data saved in Database Studio.
 #
 # Exit codes: 0 OK, 1 error (see output: which users were already changed), 2 wrong parameters
 
-declare -r SCRIPT_VERSION="1.1.0"
-declare -r SCRIPT_DATE="2026-12-28"
+declare -r SCRIPT_VERSION="1.2.0"
+declare -r SCRIPT_DATE="2026-12-29"
 # History:
 # 1.0.0 - 2026-12-28 - First version (MaxDB 7.9, SAP ABAP).
 # 1.1.0 - 2026-12-28 - Passwords with lower case letters (SAP Note 2836809), after checking the
 #                      database version (>= 7.9.10) and DenyAuthentication.
+# 1.2.0 - 2026-12-29 - NetWeaver Java (SAP<SID>DB) and Content Server (SAPR3), --type option;
+#                      XUSER keys may belong to sqd<sid> only (no <sid>adm needed).
 
 # ---------------------------------------------------------------------------
 # Output (same layout as sap_instances.sh)
@@ -66,13 +83,14 @@ usage(){ sed -n '2,/^# Exit codes/p' "$0" | sed 's/^# \{0,1\}//'; }
 # ---------------------------------------------------------------------------
 # Parameters
 # ---------------------------------------------------------------------------
-testexec=0; SID=""; USERS="control,superdba,sapsid"; MODE="auto"
+testexec=0; SID=""; USERS="control,superdba,sapsid"; MODE="auto"; TYPE="auto"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run) testexec=1 ;;
         --sid)     SID="${2^^}"; shift ;;
         --users)   USERS="${2,,}"; shift ;;
         --mode)    MODE="${2,,}"; shift ;;
+        --type)    TYPE="${2,,}"; shift ;;
         -h|--help|help) usage; exit 0 ;;
         -v|--version|version) echo "sap_maxdb_password.sh version ${SCRIPT_VERSION} (${SCRIPT_DATE})"; exit 0 ;;
         *) err "Unknown parameter '$1'"; usage; exit 2 ;;
@@ -83,6 +101,7 @@ done
 if (( EUID != 0 )); then err "This script must be run as root."; exit 2; fi
 if [[ ! "$SID" =~ ^[A-Z][A-Z0-9]{2}$ ]]; then err "--sid <SID> is required (3 characters)."; exit 2; fi
 if [[ ! "$MODE" =~ ^(auto|db|xuser)$ ]]; then err "--mode must be auto, db or xuser."; exit 2; fi
+if [[ ! "$TYPE" =~ ^(auto|abap|java|cs)$ ]]; then err "--type must be auto, abap, java or cs."; exit 2; fi
 
 declare -A CHANGE=()
 IFS=',' read -r -a _users <<<"$USERS"
@@ -108,14 +127,14 @@ MIXED_CASE=${MIXED_CASE:-0}
 ver_ge(){ [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" == "$2" ]]; }
 
 SIDADM="${SID,,}adm"; SQDSID="sqd${SID,,}"
-if ! id "$SIDADM" >/dev/null 2>&1; then err "User $SIDADM does not exist on this host."; exit 2; fi
+# OS users whose XUSER keys are updated (the ones that exist)
+OS_USERS=()
+id "$SIDADM" >/dev/null 2>&1 && OS_USERS+=("$SIDADM")
+id "$SQDSID" >/dev/null 2>&1 && OS_USERS+=("$SQDSID")
+if (( ${#OS_USERS[@]} == 0 )); then err "Neither $SIDADM nor $SQDSID exists on this host."; exit 2; fi
 if [[ "$MODE" == "auto" ]]; then
     if id "$SQDSID" >/dev/null 2>&1; then MODE="db"; else MODE="xuser"; fi
 fi
-
-# OS users whose XUSER keys are updated
-OS_USERS=("$SIDADM")
-id "$SQDSID" >/dev/null 2>&1 && OS_USERS+=("$SQDSID")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -124,8 +143,8 @@ TMPFILES=()
 cleanup(){ local f; for f in "${TMPFILES[@]}"; do rm -f "$f"; done; }
 trap cleanup EXIT
 
-# Runs dbmcli as <sid>adm with XUSER key c and the given commands (one per line) from a
-# temporary file readable only by <sid>adm, so passwords never appear in the process list.
+# Runs dbmcli as KEY_OWNER with XUSER key c and the given commands (one per line) from a
+# temporary file readable only by KEY_OWNER, so passwords never appear in the process list.
 # $1 = text shown instead of the commands (passwords masked), $2 = commands, $3 = extra options
 # Prints the dbmcli output; returns 0 only if dbmcli answered OK.
 dbmcli_c(){
@@ -134,8 +153,8 @@ dbmcli_c(){
     f=$(mktemp /tmp/.sap_maxdb_pw.XXXXXX) || return 1
     TMPFILES+=("$f")
     printf '%s\n' "$commands" > "$f"
-    chown "$SIDADM" "$f"; chmod 600 "$f"
-    out=$(su - "$SIDADM" -c "dbmcli -U c ${opts} -i $f" 2>&1); rc=$?
+    chown "$KEY_OWNER" "$f"; chmod 600 "$f"
+    out=$(su - "$KEY_OWNER" -c "dbmcli -U c ${opts} -i $f" 2>&1); rc=$?
     rm -f "$f"
     DBMCLI_OUT="$out"
     if (( rc != 0 )) || ! grep -q '^OK' <<<"$out" || grep -q '^ERR' <<<"$out"; then
@@ -183,7 +202,9 @@ update_xuser(){
             fi
         done < <(xuser_keys "$os")
     done
-    if (( n == 0 )); then
+    if (( n == 0 )) && [[ "$TYPE" == "java" && "$dbuser" == "$SAPSID_USER" ]]; then
+        log "No XUSER key uses ${dbuser} (normal for Java: AS Java uses the secure store)."
+    elif (( n == 0 )); then
         warn "No XUSER key uses ${dbuser} for ${OS_USERS[*]}."
     else
         (( testexec )) || ok "${n} XUSER key(s) updated for ${dbuser}"
@@ -217,20 +238,47 @@ if (( testexec )); then
 fi
 
 section "Checks"
-# Schema owner from the DEFAULT key of <sid>adm (SAP<SID>, or SAPR3 in old systems)
-SAPSID_USER=$(xuser_keys "$SIDADM" | awk -F'|' '$1 == "DEFAULT" { print $2; exit }')
-if [[ -z "$SAPSID_USER" ]]; then
-    SAPSID_USER="SAP${SID}"
-    warn "No XUSER key DEFAULT for ${SIDADM}: assuming schema user ${SAPSID_USER}."
+# dbmcli runs as the first OS user that has the key c
+KEY_OWNER=""
+for os in "${OS_USERS[@]}"; do
+    while IFS='|' read -r key user db node _; do
+        [[ -n "$key" ]] && log "${os} key ${key}: ${user}@${db} (${node})"
+        [[ "$key" == "c" && -z "$KEY_OWNER" ]] && KEY_OWNER="$os"
+    done < <(xuser_keys "$os")
+done
+if [[ -z "$KEY_OWNER" ]]; then
+    if [[ "$MODE" == "db" ]]; then
+        fail "No XUSER key c for ${OS_USERS[*]}: dbmcli -U c cannot log on as CONTROL."
+    fi
+    KEY_OWNER="${OS_USERS[0]}"
 fi
-log "Schema user: ${SAPSID_USER}. XUSER keys of: ${OS_USERS[*]}"
-while IFS='|' read -r key user db node _; do
-    [[ -n "$key" ]] && log "  ${SIDADM} key ${key}: ${user}@${db} (${node})"
-done < <(xuser_keys "$SIDADM")
+DEFAULT_USER=$(xuser_keys "$KEY_OWNER" | awk -F'|' '$1 == "DEFAULT" { print $2; exit }')
+
+# System type
+if [[ "$TYPE" == "auto" ]]; then
+    if compgen -G "/usr/sap/${SID}/J[0-9][0-9]" >/dev/null; then TYPE="java"
+    elif compgen -G "/usr/sap/${SID}/C[0-9][0-9]" >/dev/null; then TYPE="cs"
+    elif [[ "$DEFAULT_USER" == "SAPR3" ]] && ! compgen -G "/usr/sap/${SID}/D*[0-9][0-9]" >/dev/null; then TYPE="cs"
+    else TYPE="abap"
+    fi
+fi
+case "$TYPE" in
+    abap) TYPE_TEXT="ABAP";                SAPSID_USER="${DEFAULT_USER:-SAP${SID}}" ;;
+    java) TYPE_TEXT="NetWeaver Java";      SAPSID_USER="SAP${SID}DB"
+          [[ "$DEFAULT_USER" == *DB ]] && SAPSID_USER="$DEFAULT_USER" ;;
+    cs)   TYPE_TEXT="SAP Content Server";  SAPSID_USER="${DEFAULT_USER:-SAPR3}" ;;
+esac
+log "System type: ${TYPE_TEXT}. Schema user: ${SAPSID_USER}. dbmcli runs as ${KEY_OWNER}."
+[[ "$TYPE" == "abap" && -z "$DEFAULT_USER" ]] && warn "No XUSER key DEFAULT: assuming schema user ${SAPSID_USER}."
+
+# Content Server: report RSCMSPWS cannot set passwords with lower case letters (KBA 3013659)
+if [[ "$TYPE" == "cs" && -n "${CHANGE[sapsid]}" && "${NEWPW[sapsid]}" =~ [a-z] ]]; then
+    fail "Content Server: the ${SAPSID_USER} password must have upper case letters and digits only, because report RSCMSPWS cannot set lower case letters (KBA 3013659)."
+fi
 
 if [[ "$MODE" == "db" ]]; then
     if ! dbmcli_c "db_state" "db_state"; then
-        fail "dbmcli -U c does not work for ${SIDADM} (XUSER key c missing or wrong CONTROL password)."
+        fail "dbmcli -U c does not work for ${KEY_OWNER} (wrong CONTROL password in key c?)."
     fi
     if ! grep -qi 'ONLINE' <<<"$DBMCLI_OUT"; then
         show_output "$DBMCLI_OUT"
@@ -273,7 +321,7 @@ fi
 
 if [[ "$MODE" == "xuser" ]] && (( MIXED_CASE )); then
     # The client software of this application server must be >= 7.9.10 (SAP Note 2836809)
-    clver=$(su - "$SIDADM" -c "sdbregview -l" 2>/dev/null | awk '/^ *Base / { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+/) { print $i; exit } }')
+    clver=$(su - "$KEY_OWNER" -c "sdbregview -l" 2>/dev/null | awk '/^ *Base / { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+/) { print $i; exit } }')
     if [[ -z "$clver" ]]; then
         warn "Cannot read the MaxDB client version (sdbregview -l). Case-sensitive passwords need a client >= 7.9.10 (SAP Note 2836809)."
     elif ! ver_ge "$clver" "7.9.10"; then
@@ -293,6 +341,9 @@ if [[ "$MODE" == "xuser" ]]; then
     done
 else
     section "Change passwords in database ${SID}"
+    if [[ "$TYPE" == "java" && -n "${CHANGE[sapsid]}" ]]; then
+        warn "Java: new database connections of ${SAPSID_USER} fail from now until the secure store has the new password and the Java instances are restarted. Best done with Java stopped."
+    fi
     if [[ -n "${CHANGE[superdba]}" ]]; then
         step "SUPERDBA (database system administrator)"
         if (( ! testexec )); then
@@ -341,7 +392,7 @@ if (( testexec )); then
 else
     vrc=0
     # On application servers dbmcli may not be installed
-    if su - "$SIDADM" -c "command -v dbmcli" >/dev/null 2>&1; then
+    if su - "$KEY_OWNER" -c "command -v dbmcli" >/dev/null 2>&1; then
         step "dbmcli -U c db_state"
         if dbmcli_c "db_state" "db_state"; then ok "CONTROL logon with key c works"; else err "dbmcli -U c failed"; vrc=1; fi
     fi
@@ -349,7 +400,11 @@ else
         step "SUPERDBA SQL logon"
         if dbmcli_c "sql_connect SUPERDBA,********" "sql_connect SUPERDBA,${NEWPW[superdba]}"; then ok "SUPERDBA logon works"; else err "SUPERDBA logon failed"; vrc=1; fi
     fi
-    if [[ -n "${CHANGE[sapsid]}" ]]; then
+    if [[ "$MODE" == "db" && -n "${CHANGE[sapsid]}" ]]; then
+        step "${SAPSID_USER} SQL logon"
+        if dbmcli_c "sql_connect ${SAPSID_USER},********" "sql_connect ${SAPSID_USER},${NEWPW[sapsid]}"; then ok "${SAPSID_USER} logon works"; else err "${SAPSID_USER} logon failed"; vrc=1; fi
+    fi
+    if [[ "$TYPE" == "abap" && -n "${CHANGE[sapsid]}" ]] && id "$SIDADM" >/dev/null 2>&1; then
         step "R3trans -d (SAP work processes connect with key DEFAULT)"
         cmdline "su - ${SIDADM} -c \"R3trans -d\""
         out=$(su - "$SIDADM" -c "cd /tmp && R3trans -d" 2>&1); r=$?
@@ -362,10 +417,18 @@ else
 fi
 
 if (( ! testexec )) && [[ "$MODE" == "db" ]]; then
-    section "Manual steps still needed (SAP Note 25591)"
+    section "Manual steps still needed"
     log "- Application servers on other hosts: run this script there with --mode xuser (same users)"
-    log "- DB59: secondary database connections that use the changed users"
-    log "- Database Studio: logon data saved on the administrators' PCs"
+    log "- DB59: secondary database connections that use the changed users (SAP Note 25591)"
+    log "- Database Studio: logon data saved on the administrators' PCs (SAP Note 25591)"
+    if [[ "$TYPE" == "java" && -n "${CHANGE[sapsid]}" ]]; then
+        log "- Java secure store: configtool > Secure Store > jdbc/pool/${SID}/Password = new password,"
+        log "  Add, Save (KBA 3081433), then restart the Java instances: sap_instances.sh system_restart ${SID}"
+    fi
+    if [[ "$TYPE" == "cs" && -n "${CHANGE[sapsid]}" ]]; then
+        log "- Content Server: report RSCMSPWS in every SAP system that uses the content repositories,"
+        log "  with the new ${SAPSID_USER} password (SAP Note 661852); then check the repositories in CSADMIN"
+    fi
 fi
 
 echo ""
