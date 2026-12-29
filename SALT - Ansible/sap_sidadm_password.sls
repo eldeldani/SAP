@@ -2,20 +2,26 @@
   sap_sidadm_password.sls
 
   Changes the OS password of <sid>adm on the minion, and sets the same password for the
-  MaxDB OS users sqd<sid> and sdb when they exist. Only SIDs of the SAP instances detected
-  on the minion (/usr/sap/sapservices, same detection as sap_instances.sh) are accepted,
-  and only local users (/etc/passwd) are changed, so LDAP/AD users are never touched.
+  database OS users of that SID when they exist: sqd<sid> and sdb (MaxDB), ora<sid> and
+  oracle (Oracle). Only SIDs of the SAP instances detected on the minion
+  (/usr/sap/sapservices, same detection as sap_instances.sh) are accepted, and only local
+  users (/etc/passwd) are changed, so LDAP/AD users are never touched.
 
   Users changed for each selected SID (the ones that exist locally):
     <sid>adm   SAP system administrator
     sqd<sid>   MaxDB database owner
     sdb        MaxDB software owner, only when the SID has a local sqd<sid> (runs on MaxDB).
                Shared by every MaxDB on the host: changing it for one SID changes it for all.
+    ora<sid>   Oracle database owner
+    oracle     Oracle software owner, only when the SID has a local ora<sid> (runs on Oracle).
+               Shared by every Oracle database on the host: changing it for one SID changes
+               it for all of them.
 
-  Version: 1.1.0 (2026-12-28)
+  Version: 1.2.0 (2026-12-29)
   History:
     1.0.0 - 2026-12-28 - <sid>adm only.
     1.1.0 - 2026-12-28 - Also sqd<sid> and sdb, with the same password.
+    1.2.0 - 2026-12-29 - Also ora<sid> and oracle, with the same password.
 
   The password is passed as a hash, never in clear text (pillar data is visible in the
   process list, the shell history and the Salt job cache). Generate it on the master:
@@ -24,7 +30,7 @@
   Examples:
     # Preview (nothing is changed)
     salt '<minion>' state.apply sap_sidadm_password pillar='{"SID": "PRD", "password_hash": "$6$..."}' test=True
-    # Change prdadm (and sqdprd / sdb if they exist)
+    # Change prdadm (and sqdprd / sdb or oraprd / oracle if they exist)
     salt '<minion>' state.apply sap_sidadm_password pillar='{"SID": "PRD", "password_hash": "$6$..."}'
     # Change every <sid>adm of the instances detected on the minion
     salt '<minion>' state.apply sap_sidadm_password pillar='{"SID": "all", "password_hash": "$6$..."}'
@@ -52,35 +58,37 @@
 {%-   endfor %}
 {%- endif %}
 
-{#- Candidate users of the selected SIDs: <sid>adm and sqd<sid> per SID #}
+{#- Users per SID, and users shared by every database of a type on the host:
+    the shared user is included only when one of the SIDs has a local per-SID user of that type #}
+{%- set per_sid = ['adm', 'sqd', 'ora'] %}
+{%- set shared = {'sqd': 'sdb', 'ora': 'oracle'} %}
+
+{#- Local users (in /etc/passwd) of a list of SIDs, per-SID users first, then shared ones #}
+{%- macro local_users_of(sids) -%}
+{%-   set found = [] %}
+{%-   for sid in sids %}
+{%-     for kind in per_sid %}
+{%-       set user = (sid | lower ~ 'adm') if kind == 'adm' else (kind ~ (sid | lower)) %}
+{%-       if salt['file.search']('/etc/passwd', '^' ~ user ~ ':') %}{% do found.append(user) %}{% endif %}
+{%-     endfor %}
+{%-   endfor %}
+{%-   for kind, user in shared | dictsort %}
+{%-     if (' ' ~ kind) in (' ' ~ found | join(' ')) and salt['file.search']('/etc/passwd', '^' ~ user ~ ':') %}
+{%-       do found.append(user) %}
+{%-     endif %}
+{%-   endfor %}
+{{- found | join(' ') }}
+{%- endmacro %}
+
 {%- set selected = detected if sid_req == 'ALL' else ([sid_req] if sid_req in detected else []) %}
+{%- set targets = local_users_of(selected).split() %}
+{#- For the error message: every user that was looked for #}
 {%- set candidates = [] %}
 {%- for sid in selected %}
-{%-   do candidates.extend([sid | lower ~ 'adm', 'sqd' ~ (sid | lower)]) %}
+{%-   do candidates.extend([sid | lower ~ 'adm', 'sqd' ~ (sid | lower), 'ora' ~ (sid | lower)]) %}
 {%- endfor %}
-
-{#- Only the ones that exist as local users #}
-{%- set targets = [] %}
-{%- for user in candidates %}
-{%-   if salt['file.search']('/etc/passwd', '^' ~ user ~ ':') %}
-{%-     do targets.append(user) %}
-{%-   endif %}
-{%- endfor %}
-
-{#- sdb only when a selected SID runs on MaxDB (it has a local sqd<sid> user) #}
-{%- if ' sqd' in (' ' ~ targets | join(' ')) and salt['file.search']('/etc/passwd', '^sdb:') %}
-{%-   do candidates.append('sdb') %}
-{%-   do targets.append('sdb') %}
-{%- endif %}
-
 {#- For SID=list: every local user of the detected SIDs #}
-{%- set local_users = [] %}
-{%- for sid in detected %}
-{%-   for user in [sid | lower ~ 'adm', 'sqd' ~ (sid | lower)] %}
-{%-     if salt['file.search']('/etc/passwd', '^' ~ user ~ ':') %}{% do local_users.append(user) %}{% endif %}
-{%-   endfor %}
-{%- endfor %}
-{%- if ' sqd' in (' ' ~ local_users | join(' ')) and salt['file.search']('/etc/passwd', '^sdb:') %}{% do local_users.append('sdb') %}{% endif %}
+{%- set local_users = local_users_of(detected).split() %}
 {%- set hash_ok = password_hash[:3] in ['$6$', '$5$', '$y$'] and password_hash.count('$') >= 3 %}
 
 {%- if not detected %}
